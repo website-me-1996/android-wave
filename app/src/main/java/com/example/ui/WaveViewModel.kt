@@ -10,15 +10,14 @@ import androidx.lifecycle.viewModelScope
 import com.example.assistant.AssistantSessionBus
 import com.example.data.DemoArabicFeedSource
 import com.example.data.FeedSource
-import com.example.data.MarketIntelligenceRepository
 import com.example.data.WavePreferencesRepository
-import com.example.data.local.WaveMarketDatabase
 import android.system.Os
 import android.system.OsConstants
 import com.example.domain.model.AnalysisMode
 import com.example.domain.model.CustomInterestCategory
-import com.example.domain.model.DiscoveredTopicCluster
+import com.example.domain.model.E5InputPrefix
 import com.example.domain.model.EngineRuntimeTelemetry
+import com.example.domain.model.ExtractedComment
 import com.example.domain.model.ExtractedFacebookItem
 import com.example.domain.model.FacebookItemKind
 import com.example.domain.model.FeedPost
@@ -28,10 +27,7 @@ import com.example.domain.model.FilteringConfig
 import com.example.domain.model.FilteringPreset
 import com.example.domain.model.FloatingAssistantState
 import com.example.domain.model.LocalAiLabResult
-import com.example.domain.model.LocalDatabaseStats
 import com.example.domain.model.LocalEngineStatus
-import com.example.domain.model.MarketPulseFilter
-import com.example.domain.model.MarketPulseSnapshot
 import com.example.domain.model.OperatingMode
 import com.example.domain.model.PostFilterDecision
 import com.example.domain.model.ReaderContentChannel
@@ -39,13 +35,14 @@ import com.example.domain.model.SavedReaderBookmark
 import com.example.domain.model.TextPairSimilarityResult
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.TopicWave
+import com.example.domain.model.WaveTopicCatalog
+import com.example.engine.ArabicTextNormalizer
 import com.example.engine.LocalModelRegistry
 import com.example.engine.LocalPostOcrProcessor
 import com.example.engine.OnnxMultilingualE5Embedder
 import com.example.engine.OnnxPaddleOcrEngine
 import com.example.engine.StrictProductionEmbedder
 import com.example.engine.WaveFilteringEngine
-import com.example.engine.market.MarketIntelligenceEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,8 +56,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.ceil
+import kotlin.math.sqrt
 
 /**
  * Pure-Kotlin helper computing the 30-minute Pause button lock state.
@@ -120,18 +119,14 @@ data class WaveUiState(
     val savedBookmarks: List<SavedReaderBookmark> = emptyList(),
     val dismissedDigestTopicIds: Set<String> = emptySet(),
     val revealedTopicIds: Set<String> = emptySet(),
+    val revealedPostIds: Set<String> = emptySet(),
     val assistantState: FloatingAssistantState = FloatingAssistantState(),
     val modelImportMessage: String? = null,
     val lastPostErrorNotice: String? = null,
-    val marketPulse: MarketPulseSnapshot = MarketPulseSnapshot(),
-    val marketFilter: MarketPulseFilter = MarketPulseFilter(),
     val customCategories: List<CustomInterestCategory> = emptyList(),
     val pauseLockRemainingMs: Long = PauseLockPolicy.LOCK_DURATION_MS,
     val isPauseUnlocked: Boolean = false,
     val readerFeedbackBanner: String? = null,
-    val localDatabaseStats: LocalDatabaseStats = LocalDatabaseStats(),
-    val databaseActionMessage: String? = null,
-    val isDatabaseOperationBusy: Boolean = false,
     val engineTelemetry: EngineRuntimeTelemetry = EngineRuntimeTelemetry(),
     val labAnalysisResult: LocalAiLabResult? = null,
     val labPairSimilarityResult: TextPairSimilarityResult? = null,
@@ -162,16 +157,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         initialOcrEngine = null
     )
 
-    private val marketEngine = MarketIntelligenceEngine(
-        embedderProvider = { filteringEngine.currentEmbedder() }
-    )
-    private val marketDatabase = WaveMarketDatabase.getInstance(appContext)
-    private val marketRepository = MarketIntelligenceRepository(
-        dao = marketDatabase.marketIntelligenceDao(),
-        engine = marketEngine,
-        dbSizeBytesProvider = { computeRoomDatabaseSizeBytes() }
-    )
-
     private val _engineStatus = MutableStateFlow(
         LocalEngineStatus(
             isPreparing = true,
@@ -198,12 +183,10 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedReaderChannel = MutableStateFlow(ReaderContentChannel.ALL)
     private val _dismissedDigestTopicIds = MutableStateFlow<Set<String>>(emptySet())
     private val _revealedTopicIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _revealedPostIds = MutableStateFlow<Set<String>>(emptySet())
     private val _readerFeedbackBanner = MutableStateFlow<String?>(null)
 
-    private val _marketFilter = MutableStateFlow(MarketPulseFilter())
     private val _clockTickMs = MutableStateFlow(System.currentTimeMillis())
-    private val _databaseActionMessage = MutableStateFlow<String?>(null)
-    private val _isDatabaseOperationBusy = MutableStateFlow(false)
 
     private var modelDownloadJob: kotlinx.coroutines.Job? = null
     private val rebuildMutex = Mutex()
@@ -235,18 +218,22 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val readerFlow = combine(
-        _extractedReaderItems,
-        _selectedReaderChannel,
-        preferencesRepo.savedBookmarksFlow,
+        combine(
+            _extractedReaderItems,
+            _selectedReaderChannel,
+            preferencesRepo.savedBookmarksFlow
+        ) { items, channel, bookmarks -> Triple(items, channel, bookmarks) },
         _dismissedDigestTopicIds,
-        _revealedTopicIds
-    ) { items, channel, bookmarks, dismissedDigests, revealedTopics ->
+        _revealedTopicIds,
+        _revealedPostIds
+    ) { triple, dismissedDigests, revealedTopics, revealedPosts ->
         ReaderSnapshot(
-            items = items,
-            channel = channel,
-            bookmarks = bookmarks,
+            items = triple.first,
+            channel = triple.second,
+            bookmarks = triple.third,
             dismissedDigests = dismissedDigests,
-            revealedTopics = revealedTopics
+            revealedTopics = revealedTopics,
+            revealedPostIds = revealedPosts
         )
     }
 
@@ -266,34 +253,16 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private val marketAndLockFlow = combine(
-        marketRepository.observeMarketPulse(_marketFilter),
-        _marketFilter,
+    private val lockAndCategoriesFlow = combine(
         preferencesRepo.customCategoriesFlow,
         preferencesRepo.pauseLockStartedAtMsFlow,
         _clockTickMs
-    ) { marketPulse, marketFilter, customCats, lockStartMs, nowMs ->
+    ) { customCats, lockStartMs, nowMs ->
         val remaining = PauseLockPolicy.remainingLockMs(lockStartMs, nowMs)
-        MarketAndLockSnapshot(
-            marketPulse = marketPulse,
-            marketFilter = marketFilter,
+        LockAndCategoriesSnapshot(
             customCategories = customCats,
             pauseLockRemainingMs = remaining,
             isPauseUnlocked = remaining == 0L
-        )
-    }
-
-    private val dbAndFeedbackFlow = combine(
-        marketRepository.observeDatabaseStats(),
-        _databaseActionMessage,
-        _isDatabaseOperationBusy,
-        _readerFeedbackBanner
-    ) { dbStats, dbMessage, dbBusy, feedback ->
-        DbAndFeedbackSnapshot(
-            dbStats = dbStats,
-            dbMessage = dbMessage,
-            dbBusy = dbBusy,
-            feedback = feedback
         )
     }
 
@@ -317,9 +286,9 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         baseFlow,
         readerFlow,
         demoAndAuxFlow,
-        marketAndLockFlow,
-        dbAndFeedbackFlow
-    ) { base, reader, aux, marketAndLock, dbFeedback ->
+        lockAndCategoriesFlow,
+        _readerFeedbackBanner
+    ) { base, reader, aux, lockAndCats, feedback ->
         WaveUiState(
             config = base.config,
             engineStatus = base.engineStatus,
@@ -335,18 +304,14 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
             savedBookmarks = reader.bookmarks,
             dismissedDigestTopicIds = reader.dismissedDigests,
             revealedTopicIds = reader.revealedTopics,
+            revealedPostIds = reader.revealedPostIds,
             assistantState = aux.assistant,
             modelImportMessage = aux.importMsg,
             lastPostErrorNotice = aux.postErr ?: base.stats.lastError,
-            marketPulse = marketAndLock.marketPulse,
-            marketFilter = marketAndLock.marketFilter,
-            customCategories = marketAndLock.customCategories,
-            pauseLockRemainingMs = marketAndLock.pauseLockRemainingMs,
-            isPauseUnlocked = marketAndLock.isPauseUnlocked,
-            readerFeedbackBanner = dbFeedback.feedback,
-            localDatabaseStats = dbFeedback.dbStats,
-            databaseActionMessage = dbFeedback.dbMessage,
-            isDatabaseOperationBusy = dbFeedback.dbBusy
+            customCategories = lockAndCats.customCategories,
+            pauseLockRemainingMs = lockAndCats.pauseLockRemainingMs,
+            isPauseUnlocked = lockAndCats.isPauseUnlocked,
+            readerFeedbackBanner = feedback
         )
     }
 
@@ -379,7 +344,8 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         val channel: ReaderContentChannel,
         val bookmarks: List<SavedReaderBookmark>,
         val dismissedDigests: Set<String>,
-        val revealedTopics: Set<String>
+        val revealedTopics: Set<String>,
+        val revealedPostIds: Set<String>
     )
 
     private data class AuxSnapshot(
@@ -390,19 +356,10 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         val postErr: String?
     )
 
-    private data class MarketAndLockSnapshot(
-        val marketPulse: MarketPulseSnapshot,
-        val marketFilter: MarketPulseFilter,
+    private data class LockAndCategoriesSnapshot(
         val customCategories: List<CustomInterestCategory>,
         val pauseLockRemainingMs: Long,
         val isPauseUnlocked: Boolean
-    )
-
-    private data class DbAndFeedbackSnapshot(
-        val dbStats: LocalDatabaseStats,
-        val dbMessage: String?,
-        val dbBusy: Boolean,
-        val feedback: String?
     )
 
     private data class DiagnosticsAndLabSnapshot(
@@ -419,8 +376,20 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             preferencesRepo.configFlow.collect { cfg ->
+                val previous = latestConfig
                 latestConfig = cfg
                 filteringEngine.applyExcludedTopicIdsAsync(cfg.excludedTopicIds, cfg)
+                val feedRulesChanged =
+                    previous.blockedTopicIds != cfg.blockedTopicIds ||
+                        previous.blockedKeywords != cfg.blockedKeywords ||
+                        previous.preferredTopicIds != cfg.preferredTopicIds ||
+                        previous.preferredKeywords != cfg.preferredKeywords ||
+                        previous.focusOnlyOnInterests != cfg.focusOnlyOnInterests ||
+                        previous.topicAffinityScores != cfg.topicAffinityScores ||
+                        previous.filteringEnabled != cfg.filteringEnabled
+                if (feedRulesChanged && _extractedReaderItems.value.isNotEmpty()) {
+                    reEvaluateExtractedReaderItems(cfg)
+                }
                 if (feedSource.postsFlow.value.isNotEmpty()) {
                     rebuildDemoFeedDisplay()
                 }
@@ -446,10 +415,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                 _clockTickMs.value = System.currentTimeMillis()
                 delay(15_000L)
             }
-        }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            marketRepository.hydrateEngineFromLocalDb()
         }
 
         initializeLocalEngine()
@@ -507,7 +472,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                 modelDirectoryPath = inventory.modelsDir.absolutePath
             )
             filteringEngine.swapEmbedder(productionEmbedder)
-            marketEngine.clearInMemoryState()
 
             val paddleOcrEngine = if (inventory.hasPaddleOcr) {
                 OnnxPaddleOcrEngine(
@@ -563,7 +527,7 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Runs the exact production local analysis pipeline inside "مختبر الذكاء الاصطناعي المحلي — Local AI Lab".
+     * Runs the exact production local embedder pipeline inside "مختبر الذكاء الاصطناعي المحلي — Local AI Lab".
      * Never writes personal user test inputs to disk or logs.
      */
     fun runLocalAiLabAnalysis(rawText: String, sourceName: String? = null) {
@@ -572,13 +536,7 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.Default) {
             _isLabRunning.value = true
             try {
-                val result = marketEngine.analyzeForLocalAiLab(
-                    rawPostText = trimmed,
-                    sourceName = sourceName?.trim()?.takeIf { it.isNotEmpty() },
-                    customCategories = latestCustomCategories,
-                    useCache = false
-                )
-                _labAnalysisResult.value = result
+                _labAnalysisResult.value = analyzeTextLocally(trimmed, sourceName)
                 refreshLiveTelemetry()
             } finally {
                 _isLabRunning.value = false
@@ -593,7 +551,47 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.Default) {
             _isLabRunning.value = true
             try {
-                val result = marketEngine.compareTwoTexts(a, b)
+                val embedder = filteringEngine.currentEmbedder()
+                val normA = ArabicTextNormalizer.normalizeWithFranco(a)
+                val normB = ArabicTextNormalizer.normalizeWithFranco(b)
+                val startNs = System.nanoTime()
+                val vecA = embedder.analyze(normA.ifBlank { a }, E5InputPrefix.PASSAGE)
+                val vecB = embedder.analyze(normB.ifBlank { b }, E5InputPrefix.PASSAGE)
+                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+
+                val result = if (vecA.analysisMode == AnalysisMode.UNAVAILABLE ||
+                    vecB.analysisMode == AnalysisMode.UNAVAILABLE ||
+                    vecA.embedding.isEmpty() ||
+                    vecB.embedding.isEmpty()
+                ) {
+                    TextPairSimilarityResult(
+                        textA = a,
+                        textB = b,
+                        cosineSimilarity = null,
+                        latencyMs = elapsedMs,
+                        analysisMode = AnalysisMode.UNAVAILABLE,
+                        interpretationArabic = "تعذر حساب التشابه الدلالي — النموذج غير محمّل",
+                        errorReason = vecA.failureReason ?: vecB.failureReason
+                            ?: "التحليل الدلالي متوقف لعدم توفر نموذج Multilingual E5 Small INT8"
+                    )
+                } else {
+                    val sim = cosineSimilarity(vecA.embedding, vecB.embedding)
+                    val interpretation = when {
+                        sim >= 0.85f -> "تشابه دلالي مرتفع جدًا (نفس المعنى أو إعادة صياغة قريبة)"
+                        sim >= 0.72f -> "تشابه دلالي واضح (نفس الموضوع العام)"
+                        sim >= 0.55f -> "ارتباط دلالي متوسط (تقاطع جزئي في السياق)"
+                        else -> "موضوعان مختلفان دلاليًا"
+                    }
+                    TextPairSimilarityResult(
+                        textA = a,
+                        textB = b,
+                        cosineSimilarity = sim,
+                        latencyMs = elapsedMs,
+                        analysisMode = if (vecA.isFromOnnxModel) AnalysisMode.AI else AnalysisMode.RULES_ONLY,
+                        interpretationArabic = interpretation,
+                        errorReason = null
+                    )
+                }
                 _labPairSimilarityResult.value = result
                 refreshLiveTelemetry()
             } finally {
@@ -617,15 +615,10 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
             _diagnosticTestSummary.value = "جاري تنفيذ اختبار استدلال محلي فعلي..."
             try {
                 val probeText = "محتاج أشتري لابتوب مستعمل للبرمجة في الإسكندرية في حدود 15 ألف جنيه"
-                val result = marketEngine.analyzeForLocalAiLab(
-                    rawPostText = probeText,
-                    sourceName = "اختبار تشخيصي محلي",
-                    customCategories = latestCustomCategories,
-                    useCache = false
-                )
+                val result = analyzeTextLocally(probeText, "اختبار تشخيصي محلي")
                 refreshLiveTelemetry()
                 _diagnosticTestSummary.value = if (result.analysisMode == AnalysisMode.UNAVAILABLE) {
-                    "نتيجة الاختبار: التحليل الدلالي متوقف (${result.errorReason ?: "نموذج Multilingual E5 غير محمّل"}). القارئ وقاعدة Room تعملان بشكل طبيعي."
+                    "نتيجة الاختبار: التحليل الدلالي متوقف (${result.errorReason ?: "نموذج Multilingual E5 غير محمّل"}). القارئ يعمل بشكل طبيعي."
                 } else {
                     val simText = result.primarySimilarityScore?.let { "%.3f".format(java.util.Locale.US, it) } ?: "—"
                     "نجح الاستدلال المحلي الفعلي (${result.analysisMode.codeLabel}) • التصنيف: ${result.primaryCategoryLabel} • التشابه: $simText • الأبعاد: ${result.embeddingDimensions} • الزمن: ${result.inferenceLatencyMs} م.ث"
@@ -639,6 +632,71 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun analyzeTextLocally(rawPostText: String, sourceName: String?): LocalAiLabResult {
+        val embedder = filteringEngine.currentEmbedder()
+        val telemetry = embedder.runtimeTelemetry()
+        val normalized = ArabicTextNormalizer.normalizeWithFranco(rawPostText)
+        val combined = if (!sourceName.isNullOrBlank()) "$sourceName\n$normalized" else normalized
+        val vectorInfo = embedder.analyze(combined.ifBlank { rawPostText }, E5InputPrefix.PASSAGE)
+        val isUnavailable = vectorInfo.analysisMode == AnalysisMode.UNAVAILABLE || vectorInfo.embedding.isEmpty()
+
+        val rankings = if (isUnavailable) {
+            emptyList()
+        } else {
+            latestCustomCategories.mapNotNull { cat ->
+                val catVec = embedder.analyze(cat.seedPhrases.ifBlank { cat.name }, E5InputPrefix.QUERY).embedding
+                if (catVec.isEmpty()) null else cat.name to cosineSimilarity(vectorInfo.embedding, catVec)
+            }.sortedByDescending { it.second }.take(5)
+        }
+
+        val topMatch = rankings.firstOrNull()
+        val secondMatch = rankings.getOrNull(1)
+        val attribution = listOf(
+            "التضمين الدلالي" to when (vectorInfo.analysisMode) {
+                AnalysisMode.AI, AnalysisMode.HYBRID -> "ONNX Multilingual E5 (محلي بالكامل)"
+                AnalysisMode.RULES_ONLY -> "محرك قواعد اختباري (ليس ONNX)"
+                AnalysisMode.UNAVAILABLE -> "متوقف — نموذج Multilingual E5 غير محمّل"
+            },
+            "تطبيع النص" to "تطبيع عربي/فرانكو محلي في الذاكرة"
+        )
+
+        return LocalAiLabResult(
+            inputText = rawPostText,
+            normalizedText = normalized,
+            tokenCount = vectorInfo.tokenCount,
+            inferenceLatencyMs = vectorInfo.inferenceLatencyMs,
+            embeddingDimensions = vectorInfo.embedding.size,
+            analysisMode = vectorInfo.analysisMode,
+            modelName = telemetry.modelName,
+            modelVersion = vectorInfo.modelVersion,
+            primaryCategoryLabel = topMatch?.first ?: vectorInfo.suggestedArabicTitle,
+            primarySimilarityScore = if (isUnavailable) null else topMatch?.second,
+            secondaryCategoryLabel = if (isUnavailable) null else secondMatch?.first,
+            secondarySimilarityScore = if (isUnavailable) null else secondMatch?.second,
+            similarityRankings = rankings,
+            discoveredTopics = if (isUnavailable) emptyList() else vectorInfo.tokens.distinct().take(4),
+            intentLabel = "تصفية اهتمامات شخصية",
+            sentimentLabel = "محايد",
+            componentAttribution = attribution,
+            rejectionReason = vectorInfo.failureReason,
+            errorReason = if (isUnavailable) vectorInfo.failureReason else null
+        )
+    }
+
+    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        if (a.isEmpty() || b.isEmpty() || a.size != b.size) return 0f
+        var dot = 0f
+        var normA = 0f
+        var normB = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+            normA += a[i] * a[i]
+            normB += b[i] * b[i]
+        }
+        val denom = sqrt(normA) * sqrt(normB)
+        return if (denom > 0f) (dot / denom).coerceIn(-1f, 1f) else 0f
+    }
+
     /**
      * Processes a real visible Facebook post extracted from [WaveWebView] asynchronously on
      * [Dispatchers.Default] via PaddleOCR + dHash + [WaveFilteringEngine] + [MarketIntelligenceRepository].
@@ -646,41 +704,50 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     fun processVisibleFacebookPost(itemJson: String, imageDataUrl: String?) {
         viewModelScope.launch(Dispatchers.Default) {
             val parsed = parseExtractedItemJson(itemJson) ?: return@launch
+            // STRICT PER-POST RULE: pass ONLY post text (+ OCR), never parsed.author, into classifier.
+            // Append sponsored markers only to classifier input so ADS_SALES catches ads without altering UI text.
+            val classifierText = if (parsed.isSponsored) {
+                "${parsed.text}\nممول sponsored"
+            } else {
+                parsed.text
+            }
             val (decision, ocrText) = localPostOcrProcessor.processVisibleWebPost(
                 postId = parsed.id,
-                visibleText = buildString {
-                    append(parsed.author)
-                    if (!parsed.groupName.isNullOrBlank()) {
-                        append(' ')
-                        append(parsed.groupName)
-                    }
-                    append('\n')
-                    append(parsed.text)
-                },
+                visibleText = classifierText,
                 imageDataUrl = imageDataUrl,
-                config = latestConfig
-            )
-
-            // Run local 8-module Market Intelligence analysis & store anonymized metrics in Room
-            val marketAnalysis = marketRepository.analyzeAndRecordPost(
-                rawPostText = parsed.text,
-                ocrText = ocrText,
-                groupOrSourceName = parsed.groupName ?: parsed.author,
-                wasFiltered = decision.action == FilterAction.COLLAPSE,
-                customCategories = latestCustomCategories
+                config = latestConfig,
+                author = parsed.author
             )
 
             val enriched = parsed.copy(
                 ocrText = ocrText,
-                decision = decision,
-                marketIntentLabel = marketAnalysis?.intent?.arabicLabel,
-                marketCategoryLabel = marketAnalysis?.categoryLabel
+                decision = decision
             )
 
             _extractedReaderItems.update { current ->
-                val existingLiked = current.firstOrNull { it.id == enriched.id }?.isLiked ?: false
+                val existing = current.firstOrNull { it.id == enriched.id }
+                val mergedItem = if (existing != null) {
+                    val keepLiked = existing.isLiked || enriched.isLiked
+                    val keepLikesLabel = if (existing.isLiked && !enriched.isLiked && existing.likesLabel.isNotBlank()) {
+                        existing.likesLabel
+                    } else {
+                        enriched.likesLabel.ifBlank { existing.likesLabel }
+                    }
+                    val mergedComments = mergeComments(existing.comments, enriched.comments)
+                    val keepCommentsLabel = enriched.commentsLabel.ifBlank {
+                        if (mergedComments.isNotEmpty()) mergedComments.size.toString() else existing.commentsLabel
+                    }
+                    enriched.copy(
+                        isLiked = keepLiked,
+                        likesLabel = keepLikesLabel,
+                        commentsLabel = keepCommentsLabel,
+                        comments = mergedComments
+                    )
+                } else {
+                    enriched
+                }
                 val withoutExisting = current.filterNot { it.id == enriched.id }
-                (listOf(enriched.copy(isLiked = existingLiked)) + withoutExisting).take(MAX_EXTRACTED_READER_ITEMS)
+                (listOf(mergedItem) + withoutExisting).take(MAX_EXTRACTED_READER_ITEMS)
             }
 
             val stats = filteringEngine.statsFlow.value
@@ -692,7 +759,53 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     fun markReaderItemLiked(postId: String, liked: Boolean) {
         _extractedReaderItems.update { items ->
             items.map { item ->
-                if (item.id == postId) item.copy(isLiked = liked) else item
+                if (item.id == postId && item.isLiked != liked) {
+                    val delta = if (liked) 1 else -1
+                    item.copy(
+                        isLiked = liked,
+                        likesLabel = adjustCountLabel(item.likesLabel, delta)
+                    )
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    fun addLocalCommentOrReply(
+        postId: String,
+        parentCommentId: String?,
+        commentText: String
+    ) {
+        val cleaned = stripPuaAndArtifacts(commentText)
+        if (cleaned.isBlank()) return
+        val newEntry = ExtractedComment(
+            id = "local_cmt_${System.currentTimeMillis()}_${(0..999).random()}",
+            author = "أنت",
+            text = cleaned,
+            timestampLabel = "الآن"
+        )
+        _extractedReaderItems.update { items ->
+            items.map { item ->
+                if (item.id != postId) return@map item
+                val updatedComments = if (parentCommentId.isNullOrBlank()) {
+                    item.comments + newEntry
+                } else {
+                    var attached = false
+                    val mapped = item.comments.map { comment ->
+                        if (comment.id == parentCommentId) {
+                            attached = true
+                            comment.copy(replies = comment.replies + newEntry)
+                        } else {
+                            comment
+                        }
+                    }
+                    if (attached) mapped else mapped + newEntry
+                }
+                item.copy(
+                    comments = updatedComments,
+                    commentsLabel = adjustCountLabel(item.commentsLabel, 1)
+                )
             }
         }
     }
@@ -738,17 +851,253 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         allowTopicTemporarily(topicId)
     }
 
+    fun revealFoldedPost(postId: String) {
+        _revealedPostIds.update { it + postId }
+    }
+
     fun clearExtractedReaderItems() {
         _extractedReaderItems.value = emptyList()
         _dismissedDigestTopicIds.value = emptySet()
         _revealedTopicIds.value = emptySet()
+        _revealedPostIds.value = emptySet()
     }
 
-    // --- Market Pulse Controls ---
+    // --- Personal Feed Control & Local Interaction Learning ---
 
-    fun updateMarketFilter(transform: (MarketPulseFilter) -> MarketPulseFilter) {
-        _marketFilter.update(transform)
+    fun completeInterestSetup(preferredTopicIds: Set<String>, blockedTopicIds: Set<String>) {
+        val cleanBlocked = blockedTopicIds - preferredTopicIds
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(
+                    preferredTopicIds = preferredTopicIds,
+                    blockedTopicIds = cleanBlocked,
+                    hasCompletedInterestSetup = true
+                )
+            }
+            _readerFeedbackBanner.value = "تم حفظ اهتماماتك ومواضيعك المحظورة محليًا"
+        }
     }
+
+    fun skipInterestSetup() {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { it.copy(hasCompletedInterestSetup = true) }
+        }
+    }
+
+    fun togglePreferredTopic(topicId: String) {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                val isAdding = topicId !in cfg.preferredTopicIds
+                val updatedPreferred = if (isAdding) cfg.preferredTopicIds + topicId else cfg.preferredTopicIds - topicId
+                val updatedBlocked = if (isAdding) cfg.blockedTopicIds - topicId else cfg.blockedTopicIds
+                val updatedAffinity = if (isAdding) {
+                    val prev = cfg.topicAffinityScores[topicId] ?: 0f
+                    cfg.topicAffinityScores + (topicId to (prev + 0.25f).coerceIn(-1f, 2f))
+                } else {
+                    cfg.topicAffinityScores
+                }
+                cfg.copy(
+                    preferredTopicIds = updatedPreferred,
+                    blockedTopicIds = updatedBlocked,
+                    topicAffinityScores = updatedAffinity
+                )
+            }
+        }
+    }
+
+    fun toggleBlockedTopic(topicId: String) {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                val isBlocking = topicId !in cfg.blockedTopicIds
+                val updatedBlocked = if (isBlocking) cfg.blockedTopicIds + topicId else cfg.blockedTopicIds - topicId
+                val updatedPreferred = if (isBlocking) cfg.preferredTopicIds - topicId else cfg.preferredTopicIds
+                cfg.copy(
+                    blockedTopicIds = updatedBlocked,
+                    preferredTopicIds = updatedPreferred
+                )
+            }
+        }
+    }
+
+    fun addBlockedKeyword(keyword: String) {
+        val cleaned = keyword.trim()
+        if (cleaned.length < 2) return
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(
+                    blockedKeywords = cfg.blockedKeywords + cleaned,
+                    preferredKeywords = cfg.preferredKeywords - cleaned
+                )
+            }
+        }
+    }
+
+    fun removeBlockedKeyword(keyword: String) {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(blockedKeywords = cfg.blockedKeywords - keyword)
+            }
+        }
+    }
+
+    fun addPreferredKeyword(keyword: String) {
+        val cleaned = keyword.trim()
+        if (cleaned.length < 2) return
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(
+                    preferredKeywords = cfg.preferredKeywords + cleaned,
+                    blockedKeywords = cfg.blockedKeywords - cleaned
+                )
+            }
+        }
+    }
+
+    fun removePreferredKeyword(keyword: String) {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(preferredKeywords = cfg.preferredKeywords - keyword)
+            }
+        }
+    }
+
+    fun toggleFocusOnlyOnInterests(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(focusOnlyOnInterests = enabled)
+            }
+            _readerFeedbackBanner.value = if (enabled) {
+                "تم تفعيل وضع «اهتماماتي فقط»"
+            } else {
+                "تم إيقاف وضع «اهتماماتي فقط»"
+            }
+        }
+    }
+
+    fun onPreferTopicMore(topicId: String?, fallbackText: String = "") {
+        viewModelScope.launch(Dispatchers.Default) {
+            val resolvedId = resolveCatalogTopicId(topicId, fallbackText)
+            if (resolvedId == null) {
+                val fallbackKw = fallbackText.trim().split(' ').firstOrNull { it.length >= 4 }
+                if (!fallbackKw.isNullOrBlank()) {
+                    preferencesRepo.updateConfig { cfg ->
+                        cfg.copy(preferredKeywords = cfg.preferredKeywords + fallbackKw)
+                    }
+                    _readerFeedbackBanner.value = "سنُظهر لك المزيد حول «$fallbackKw»"
+                } else {
+                    _readerFeedbackBanner.value = "تعذر تحديد موضوع هذا المنشور بعد"
+                }
+                return@launch
+            }
+            val label = WaveTopicCatalog.byId(resolvedId)?.arabicLabel ?: resolvedId
+            preferencesRepo.updateConfig { cfg ->
+                val current = cfg.topicAffinityScores[resolvedId] ?: 0f
+                val updatedScore = (current + 0.35f).coerceIn(-1f, 2f)
+                cfg.copy(
+                    blockedTopicIds = cfg.blockedTopicIds - resolvedId,
+                    topicAffinityScores = cfg.topicAffinityScores + (resolvedId to updatedScore)
+                )
+            }
+            _readerFeedbackBanner.value = "سنُظهر لك المزيد من ($label)"
+        }
+    }
+
+    fun onMuteTopicOnly(topicId: String?, fallbackText: String = "") {
+        viewModelScope.launch(Dispatchers.Default) {
+            val resolvedId = resolveCatalogTopicId(topicId, fallbackText)
+            if (resolvedId == null) {
+                _readerFeedbackBanner.value = "تعذر تحديد موضوع هذا المنشور تلقائيًا — يمكنك إضافة كلمة محظورة من الإعدادات"
+                return@launch
+            }
+            val label = WaveTopicCatalog.byId(resolvedId)?.arabicLabel ?: resolvedId
+            preferencesRepo.updateConfig { cfg ->
+                val current = cfg.topicAffinityScores[resolvedId] ?: 0f
+                val updatedScore = (current - 0.5f).coerceIn(-1f, 2f)
+                cfg.copy(
+                    blockedTopicIds = cfg.blockedTopicIds + resolvedId,
+                    preferredTopicIds = cfg.preferredTopicIds - resolvedId,
+                    topicAffinityScores = cfg.topicAffinityScores + (resolvedId to updatedScore)
+                )
+            }
+            _readerFeedbackBanner.value = "تم منع موضوع ($label) فقط — باقي منشورات الكاتب ما زالت ظاهرة"
+        }
+    }
+
+    fun onRecordPostEngagement(item: ExtractedFacebookItem, delta: Float = 0.15f) {
+        val topicId = item.decision?.matchedCatalogTopicId ?: return
+        if (topicId in latestConfig.blockedTopicIds) return
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                if (topicId in cfg.blockedTopicIds) return@updateConfig cfg
+                val current = cfg.topicAffinityScores[topicId] ?: 0f
+                val updated = (current + delta).coerceIn(-1f, 2f)
+                cfg.copy(topicAffinityScores = cfg.topicAffinityScores + (topicId to updated))
+            }
+        }
+    }
+
+    /**
+     * Passively learns positive topic affinity from real user Like/Comment taps inside WaveWebView.
+     * Never modifies blocked topics and runs strictly on-device.
+     */
+    fun recordWebPassiveEngagement(topicId: String?, postText: String, delta: Float = 0.15f) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val resolvedId = resolveCatalogTopicId(topicId, postText) ?: return@launch
+            if (resolvedId in latestConfig.blockedTopicIds) return@launch
+            preferencesRepo.updateConfig { cfg ->
+                if (resolvedId in cfg.blockedTopicIds) return@updateConfig cfg
+                val current = cfg.topicAffinityScores[resolvedId] ?: 0f
+                val updated = (current + delta).coerceIn(-1f, 2f)
+                cfg.copy(topicAffinityScores = cfg.topicAffinityScores + (resolvedId to updated))
+            }
+        }
+    }
+
+    fun resetLearnedAffinities() {
+        viewModelScope.launch {
+            preferencesRepo.updateConfig { cfg ->
+                cfg.copy(topicAffinityScores = emptyMap())
+            }
+            _readerFeedbackBanner.value = "تمت إعادة ضبط درجات التعلم المحلي"
+        }
+    }
+
+    private fun resolveCatalogTopicId(topicId: String?, fallbackText: String): String? {
+        if (!topicId.isNullOrBlank() && WaveTopicCatalog.byId(topicId) != null) {
+            return topicId
+        }
+        if (fallbackText.isBlank()) return null
+        return filteringEngine.classifyCatalogTopic(fallbackText)?.topic?.id
+    }
+
+    private fun reEvaluateExtractedReaderItems(cfg: FilteringConfig) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val currentItems = _extractedReaderItems.value
+            if (currentItems.isEmpty()) return@launch
+            val updated = currentItems.map { item ->
+                val classifierText = if (item.isSponsored) {
+                    "${item.text}\nممول sponsored"
+                } else {
+                    item.text
+                }
+                val post = FeedPost(
+                    id = item.id,
+                    author = item.author,
+                    sourceLabel = "قارئ فيسبوك المبتكر",
+                    timestampLabel = item.timestampLabel,
+                    text = classifierText,
+                    ocrText = item.ocrText,
+                    sourceType = FeedSourceType.FILTERED_WEB_BROWSER,
+                    isSimulatedDemo = false
+                )
+                val decision = filteringEngine.evaluateAsync(post, cfg)
+                item.copy(decision = decision)
+            }
+            _extractedReaderItems.value = updated
+        }
+    }
+
+    // --- Custom Local Interest Categories ---
 
     fun addCustomCategory(name: String, seedPhrases: String) {
         val trimmedName = name.trim()
@@ -761,192 +1110,90 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                 seedPhrases = seedPhrases.trim().ifBlank { trimmedName }
             )
             preferencesRepo.addCustomCategory(newCat)
-            val merged = (latestCustomCategories.filterNot { it.id == id }) + newCat
-            latestCustomCategories = merged
-            val updated = marketRepository.reclassifyHistoricalRecords(merged)
-            if (updated > 0) {
-                _databaseActionMessage.value = "تمت إضافة التصنيف وإعادة مطابقة $updated سجلًا تاريخيًا بالمتجهات الدلالية."
-            }
+            latestCustomCategories = (latestCustomCategories.filterNot { it.id == id }) + newCat
         }
     }
 
     fun deleteCustomCategory(categoryId: String) {
         viewModelScope.launch {
             preferencesRepo.deleteCustomCategory(categoryId)
-            val remaining = latestCustomCategories.filterNot { it.id == categoryId }
-            latestCustomCategories = remaining
-            marketRepository.reclassifyHistoricalRecords(remaining)
+            latestCustomCategories = latestCustomCategories.filterNot { it.id == categoryId }
         }
     }
 
-    fun promoteDiscoveredCluster(cluster: DiscoveredTopicCluster, finalTitle: String) {
-        val cleanTitle = finalTitle.trim().ifBlank { cluster.suggestedTitle }
-        viewModelScope.launch {
-            marketRepository.promoteDiscoveredCluster(cluster.clusterId, cleanTitle)
-            val newCat = CustomInterestCategory(
-                id = "custom_${cluster.clusterId}",
-                name = cleanTitle,
-                seedPhrases = cluster.sampleKeywords.joinToString(" ").ifBlank { cleanTitle }
-            )
-            preferencesRepo.addCustomCategory(newCat)
-            val merged = (latestCustomCategories.filterNot { it.id == newCat.id }) + newCat
-            latestCustomCategories = merged
-            marketRepository.reclassifyHistoricalRecords(merged)
+    private fun stripPuaAndArtifacts(raw: String): String {
+        if (raw.isEmpty()) return ""
+        return raw
+            .replace(Regex("[\\uE000-\\uF8FF\\u200B-\\u200F\\u202A-\\u202E\\uFEFF]"), "")
+            .replace("\r", "")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .trim()
+    }
+
+    private fun adjustCountLabel(current: String, delta: Int): String {
+        val trimmed = current.trim()
+        if (trimmed.isEmpty()) return if (delta > 0) delta.toString() else ""
+        val plainInt = trimmed.toIntOrNull() ?: return trimmed
+        val next = (plainInt + delta).coerceAtLeast(0)
+        return if (next == 0) "" else next.toString()
+    }
+
+    private fun mergeComments(
+        existing: List<ExtractedComment>,
+        incoming: List<ExtractedComment>
+    ): List<ExtractedComment> {
+        if (existing.isEmpty()) return incoming
+        if (incoming.isEmpty()) return existing
+        val localTopLevel = existing.filter { it.id.startsWith("local_cmt_") }
+        val existingById = existing.associateBy { it.id }
+        val mergedIncoming = incoming.map { inc ->
+            val old = existingById[inc.id]
+            val localReplies = old?.replies?.filter { it.id.startsWith("local_cmt_") }.orEmpty()
+            val incReplyIds = inc.replies.map { it.id }.toSet()
+            val combinedReplies = inc.replies + localReplies.filterNot { it.id in incReplyIds }
+            inc.copy(replies = combinedReplies)
         }
+        val incomingIds = mergedIncoming.map { it.id }.toSet()
+        return mergedIncoming + localTopLevel.filterNot { it.id in incomingIds }
     }
 
-    fun dismissDiscoveredCluster(cluster: DiscoveredTopicCluster) {
-        viewModelScope.launch {
-            marketRepository.dismissDiscoveredCluster(cluster.clusterId, cluster.suggestedTitle)
-        }
-    }
-
-    fun reclassifyLocalDatabase() {
-        if (_isDatabaseOperationBusy.value) return
-        viewModelScope.launch {
-            _isDatabaseOperationBusy.value = true
-            try {
-                val summary = marketRepository.reclassifyHistoricalRecordsDetailed(latestCustomCategories)
-                _databaseActionMessage.value = when {
-                    !filteringEngine.isUsingOnnxModel() ->
-                        "تعذرت إعادة التصنيف الدلالي لأن نموذج Multilingual E5 غير محمّل حاليًا (تم تخطي ${summary.skippedIncompatibleCount} سجلًا حفاظًا على توافق المتجهات)."
-                    summary.updatedCount > 0 && summary.skippedIncompatibleCount > 0 ->
-                        "تمت إعادة تصنيف ${summary.updatedCount} سجلًا متوافقًا، وتخطي ${summary.skippedIncompatibleCount} سجلًا لإصدار نموذج مختلف."
-                    summary.updatedCount > 0 ->
-                        "تمت إعادة تصنيف ${summary.updatedCount} سجلًا تاريخيًا باستخدام المتجهات الدلالية المحفوظة."
-                    summary.skippedIncompatibleCount > 0 ->
-                        "تم تخطي ${summary.skippedIncompatibleCount} سجلًا لأن إصدار النموذج أو أبعاد المتجه غير متوافقة مع النموذج النشط."
-                    else ->
-                        "جميع السجلات التاريخية متطابقة بالفعل مع التصنيفات الحالية."
-                }
-            } catch (t: Throwable) {
-                _databaseActionMessage.value = "تعذر إعادة تصنيف السجل: ${t.message ?: "خطأ غير متوقع"}"
-            } finally {
-                _isDatabaseOperationBusy.value = false
-            }
-        }
-    }
-
-    fun pruneExpiredLocalDatabase() {
-        if (_isDatabaseOperationBusy.value) return
-        viewModelScope.launch {
-            _isDatabaseOperationBusy.value = true
-            try {
-                val pruned = marketRepository.pruneExpiredRecords()
-                _databaseActionMessage.value = if (pruned > 0) {
-                    "تم تنظيف $pruned سجلًا أقدم من 180 يومًا بنجاح."
-                } else {
-                    "لا توجد سجلات أقدم من 180 يومًا — القاعدة منظّفة بالفعل."
-                }
-            } catch (t: Throwable) {
-                _databaseActionMessage.value = "تعذر تنظيف القاعدة: ${t.message ?: "خطأ غير متوقع"}"
-            } finally {
-                _isDatabaseOperationBusy.value = false
-            }
-        }
-    }
-
-    fun exportMarketDatabaseJson(targetUri: Uri) {
-        if (_isDatabaseOperationBusy.value) return
-        viewModelScope.launch {
-            _isDatabaseOperationBusy.value = true
-            try {
-                val report = marketRepository.buildJsonExportReport(_marketFilter.value)
-                withContext(Dispatchers.IO) {
-                    appContext.contentResolver.openOutputStream(targetUri)?.use { stream ->
-                        stream.write(report.toByteArray(Charsets.UTF_8))
-                        stream.flush()
-                    } ?: error("تعذر فتح مسار الحفظ المختار")
-                }
-                _databaseActionMessage.value = "تم تصدير تقرير نبض السوق بصيغة JSON محليًا بنجاح."
-            } catch (t: Throwable) {
-                _databaseActionMessage.value = "تعذر تصدير ملف JSON: ${t.message ?: "تحقق من المسار"}"
-            } finally {
-                _isDatabaseOperationBusy.value = false
-            }
-        }
-    }
-
-    fun exportMarketDatabaseCsv(targetUri: Uri) {
-        if (_isDatabaseOperationBusy.value) return
-        viewModelScope.launch {
-            _isDatabaseOperationBusy.value = true
-            try {
-                val csv = marketRepository.buildCsvExportReport(_marketFilter.value)
-                withContext(Dispatchers.IO) {
-                    appContext.contentResolver.openOutputStream(targetUri)?.use { stream ->
-                        stream.write(csv.toByteArray(Charsets.UTF_8))
-                        stream.flush()
-                    } ?: error("تعذر فتح مسار الحفظ المختار")
-                }
-                _databaseActionMessage.value = "تم تصدير جدول الفرص والاتجاهات بصيغة CSV محليًا بنجاح."
-            } catch (t: Throwable) {
-                _databaseActionMessage.value = "تعذر تصدير ملف CSV: ${t.message ?: "تحقق من المسار"}"
-            } finally {
-                _isDatabaseOperationBusy.value = false
-            }
-        }
-    }
-
-    fun clearDatabaseActionMessage() {
-        _databaseActionMessage.value = null
-    }
-
-    private fun computeRoomDatabaseSizeBytes(): Long {
-        val dbFile = appContext.getDatabasePath(WaveMarketDatabase.DB_NAME)
-        val walFile = java.io.File("${dbFile.absolutePath}-wal")
-        val shmFile = java.io.File("${dbFile.absolutePath}-shm")
-        var total = 0L
-        if (dbFile.exists()) total += dbFile.length()
-        if (walFile.exists()) total += walFile.length()
-        if (shmFile.exists()) total += shmFile.length()
-        return total
-    }
-
-    /**
-     * Explicit, clearly labeled local testing action allowing the user to verify the 8-module
-     * Market Intelligence pipeline offline using realistic Arabic/Egyptian/Franco market samples.
-     * Never triggered automatically on real browsing.
-     */
-    fun runExplicitMarketTestScenario() {
-        viewModelScope.launch(Dispatchers.Default) {
-            val now = System.currentTimeMillis()
-            val dayMs = 86_400_000L
-            val samples = listOf(
-                Triple("يا جماعة حد يعرف مكان في إسكندرية بيبيع لابتوب مستعمل للبرمجة في حدود 15 ألف جنيه؟ كل الأسعار بقت مبالغ فيها.", "سوق كمبيوتر إسكندرية", 0),
-                Triple("3ayez ashtery laptop mosta3mal lel barmaga fe alex fi 7dod 14 alf gneh, el as3ar ghalia gedan", "مبرمجين الإسكندرية", 1),
-                Triple("محتاج أشتري لابتوب استيراد للبرمجة في الإسكندرية بميزانية 16 ألف جنيه ومش لاقي مكان مضمون", "جروب التقنية", 2),
-                Triple("للبيع لابتوب مستعمل بحالة ممتازة للبرمجة في إسكندرية للتواصل واتساب", "سوق الكمبيوتر", 2),
-                Triple("حد يعرف كورس برمجة للأطفال في البحيرة أو الإسكندرية؟ محتاج مكان كويس لابني في ابتدائي", "أولياء أمور البحيرة والإسكندرية", 0),
-                Triple("محتاج كورس تعليم البرمجة للأطفال في دمنهور والإسكندرية بأسعار مناسبة لأن الأسعار بقت مبالغ فيها", "أولياء أمور البحيرة", 1),
-                Triple("بندور على أكاديمية تعليم البرمجة للأطفال في الإسكندرية لأطفالي ومفيش أماكن كتير", "مدارس الإسكندرية", 3),
-                Triple("عاوز بديل ChatGPT يشتغل من غير نت على الموبايل ويكون سريع", "مجتمع الذكاء الاصطناعي", 0),
-                Triple("هل فيه نموذج ذكاء صناعي للموبايل يشتغل محليًا بدون API؟", "مطوري أندرويد العرب", 1),
-                Triple("إزاي أشغل LLM محليًا على الهاتف بدون نت ومحتاج مترجم ذكي بدون API؟", "مطوري أندرويد العرب", 2),
-                Triple("بدور على شغل من البيت فريلانس برمجة أو تصميم في القاهرة", "العمل الحر مصر", 3),
-                Triple("الموبايل ده بطاريته سيئة جدًا وبيسخن بسرعة في الجيزة", "مراجعات الهواتف", 4),
-                Triple("حد يعرف شركة طاقة شمسية وطاقة بديلة كويسة في الصعيد بسبب انقطاع الكهرباء؟", "أخبار الصعيد", 5)
-            )
-            samples.forEachIndexed { idx, (text, source, daysAgo) ->
-                marketRepository.analyzeAndRecordPost(
-                    rawPostText = text,
-                    groupOrSourceName = source,
-                    wasFiltered = idx % 3 == 0,
-                    customCategories = latestCustomCategories,
-                    nowMs = now - (daysAgo * dayMs) - (idx * 60_000L)
+    private fun parseCommentsArray(array: JSONArray?): List<ExtractedComment> {
+        if (array == null || array.length() == 0) return emptyList()
+        val parsed = mutableListOf<ExtractedComment>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim().ifBlank { "cmt_$i" }
+            val text = stripPuaAndArtifacts(obj.optString("text"))
+            if (text.isBlank()) continue
+            val author = stripPuaAndArtifacts(obj.optString("author")).ifBlank { "مستخدم" }
+            val timestamp = stripPuaAndArtifacts(obj.optString("timestampLabel"))
+            val replies = parseCommentsArray(obj.optJSONArray("replies"))
+            parsed.add(
+                ExtractedComment(
+                    id = id,
+                    author = author,
+                    text = text,
+                    timestampLabel = timestamp,
+                    replies = replies
                 )
-            }
+            )
         }
+        return parsed
     }
 
     private fun parseExtractedItemJson(rawJson: String): ExtractedFacebookItem? {
         return try {
             val obj = JSONObject(rawJson)
             val id = obj.optString("id").trim()
-            val text = obj.optString("text").trim()
+            val text = stripPuaAndArtifacts(obj.optString("text"))
             val videoDuration = obj.optString("videoDuration").trim().takeIf { it.isNotEmpty() }
             val imageUrl = obj.optString("imageUrl").trim().takeIf { it.startsWith("http") }
             val isReel = obj.optBoolean("isReel", false)
+            val isSponsored = obj.optBoolean("isSponsored", false)
+            val isLiked = obj.optBoolean("isLiked", false)
             val videoStreamUrl = obj.optString("videoStreamUrl").trim().takeIf { it.startsWith("http") }
             val kind = when (obj.optString("kind").uppercase()) {
                 "VIDEO" -> FacebookItemKind.VIDEO
@@ -959,12 +1206,16 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
             if (text.length < 10 && kind != FacebookItemKind.VIDEO) return null
             if (text.isBlank() && imageUrl == null && videoDuration == null) return null
 
-            val groupName = obj.optString("groupName").trim().takeIf { it.isNotEmpty() }
+            val groupName = stripPuaAndArtifacts(obj.optString("groupName")).takeIf { it.isNotEmpty() }
+            val author = stripPuaAndArtifacts(obj.optString("author")).ifBlank { "منشور فيسبوك" }
+            val timestampLabel = stripPuaAndArtifacts(obj.optString("timestampLabel")).ifBlank { "الآن" }
+            val comments = parseCommentsArray(obj.optJSONArray("comments"))
+
             ExtractedFacebookItem(
                 id = id,
-                author = obj.optString("author").trim().ifBlank { "منشور فيسبوك" },
+                author = author,
                 groupName = groupName,
-                timestampLabel = obj.optString("timestampLabel").trim().ifBlank { "الآن" },
+                timestampLabel = timestampLabel,
                 text = text.ifBlank { if (isReel) "مقطع ريلز من فيسبوك" else "فيديو من فيسبوك" },
                 permalinkUrl = obj.optString("permalinkUrl").trim().ifBlank { "https://m.facebook.com/" },
                 imageUrl = imageUrl,
@@ -973,6 +1224,10 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                 videoStreamUrl = videoStreamUrl,
                 likesLabel = obj.optString("likesLabel").trim(),
                 commentsLabel = obj.optString("commentsLabel").trim(),
+                sharesLabel = obj.optString("sharesLabel").trim(),
+                isLiked = isLiked,
+                isSponsored = isSponsored,
+                comments = comments,
                 kind = kind
             )
         } catch (_: Throwable) {
@@ -1168,12 +1423,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     fun addCustomTestPost(author: String, text: String) {
         viewModelScope.launch(Dispatchers.Default) {
             feedSource.appendCustomPost(author, text)
-            marketRepository.analyzeAndRecordPost(
-                rawPostText = text,
-                groupOrSourceName = author,
-                wasFiltered = false,
-                customCategories = latestCustomCategories
-            )
             rebuildDemoFeedDisplay()
         }
     }
@@ -1266,7 +1515,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             filteringEngine.clearAllHistoryAsync(latestConfig)
             localPostOcrProcessor.clearCache()
-            marketRepository.clearAllMarketData()
             preferencesRepo.clearStatisticsAndWaveData()
             _expandedGroupKeys.value = emptySet()
             _feedItems.value = emptyList()
@@ -1274,7 +1522,7 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
             _dismissedDigestTopicIds.value = emptySet()
             _revealedTopicIds.value = emptySet()
             _lastPostErrorNotice.value = null
-            _readerFeedbackBanner.value = "تم مسح جميع الإحصائيات وبيانات نبض السوق المحلية بنجاح."
+            _readerFeedbackBanner.value = "تم مسح جميع الإحصائيات وبيانات الموجات المحلية بنجاح."
         }
     }
 

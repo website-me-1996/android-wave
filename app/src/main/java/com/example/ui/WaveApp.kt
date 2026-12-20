@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
@@ -19,9 +22,9 @@ import com.example.ui.screens.EngineDiagnosticsScreen
 import com.example.ui.screens.FilteringSettingsScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.InnovativeFacebookReaderScreen
+import com.example.ui.screens.InterestSetupSheet
 import com.example.ui.screens.LocalAiLabScreen
 import com.example.ui.screens.LocalAiPrivacyScreen
-import com.example.ui.screens.MarketPulseScreen
 import com.example.ui.screens.NativeAssistantScreen
 import com.example.ui.screens.OnboardingPrivacyScreen
 import com.example.ui.screens.WaveDetailScreen
@@ -29,7 +32,6 @@ import com.example.ui.screens.WelcomeScreen
 
 object WaveRoutes {
     const val READER = "reader"
-    const val MARKET_PULSE = "market_pulse"
     const val SETTINGS = "settings"
     const val HOME = "home"
     const val WAVES = "waves"
@@ -61,6 +63,7 @@ fun WaveApp(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
+    var showInterestPickerManually by rememberSaveable { mutableStateOf(false) }
     val systemDark = isSystemInDarkTheme()
     val isDarkTheme = when (uiState.config.themePreference) {
         ThemePreference.DARK -> true
@@ -100,34 +103,21 @@ fun WaveApp(
                 onClearReaderSessionItems = viewModel::clearExtractedReaderItems,
                 onLikeReaderItem = viewModel::markReaderItemLiked,
                 onSetReaderFeedback = viewModel::setReaderFeedback,
-                onOpenMarketPulse = {
-                    navController.navigate(WaveRoutes.MARKET_PULSE)
-                },
                 onOpenSettings = {
                     navController.navigate(WaveRoutes.SETTINGS)
                 },
                 onOpenWaves = {
                     navController.navigate(WaveRoutes.WAVES)
                 },
+                onPreferTopicMore = viewModel::onPreferTopicMore,
+                onMuteTopicOnly = viewModel::onMuteTopicOnly,
+                onRevealFoldedPost = viewModel::revealFoldedPost,
+                onToggleFocusOnly = viewModel::toggleFocusOnlyOnInterests,
+                onRecordEngagement = viewModel::onRecordPostEngagement,
                 onRetryEngineInit = viewModel::retryInitializeLocalEngine,
                 onOpenLocalAiPrivacy = {
                     navController.navigate(WaveRoutes.LOCAL_AI_PRIVACY)
                 }
-            )
-        }
-
-        // Local Market Intelligence & Weekly Charts Screen ("نبض السوق")
-        composable(WaveRoutes.MARKET_PULSE) {
-            MarketPulseScreen(
-                uiState = uiState,
-                onBack = { navController.popBackStack() },
-                onUpdateFilter = viewModel::updateMarketFilter,
-                onAddCustomCategory = viewModel::addCustomCategory,
-                onDeleteCustomCategory = viewModel::deleteCustomCategory,
-                onPromoteCluster = viewModel::promoteDiscoveredCluster,
-                onDismissCluster = viewModel::dismissDiscoveredCluster,
-                onRunExplicitTestScenario = viewModel::runExplicitMarketTestScenario,
-                onClearAllMarketData = viewModel::clearWaveHistory
             )
         }
 
@@ -136,7 +126,6 @@ fun WaveApp(
             FilteringSettingsScreen(
                 uiState = uiState,
                 onBack = { navController.popBackStack() },
-                onOpenMarketPulse = { navController.navigate(WaveRoutes.MARKET_PULSE) },
                 onOpenDashboard = { navController.navigate(WaveRoutes.HOME) },
                 onOpenWaves = { navController.navigate(WaveRoutes.WAVES) },
                 onOpenDemoFeed = { navController.navigate(WaveRoutes.DEMO_FEED) },
@@ -153,7 +142,16 @@ fun WaveApp(
                 onToggleFloatingHints = viewModel::toggleFloatingHints,
                 onToggleLowPowerMode = viewModel::toggleLowPowerMode,
                 onSelectTheme = viewModel::updateThemePreference,
-                onRestoreExcludedTopic = { id -> viewModel.setTopicExcluded(id, false) }
+                onRestoreExcludedTopic = { id -> viewModel.setTopicExcluded(id, false) },
+                onTogglePreferredTopic = viewModel::togglePreferredTopic,
+                onToggleBlockedTopic = viewModel::toggleBlockedTopic,
+                onAddBlockedKeyword = viewModel::addBlockedKeyword,
+                onRemoveBlockedKeyword = viewModel::removeBlockedKeyword,
+                onAddPreferredKeyword = viewModel::addPreferredKeyword,
+                onRemovePreferredKeyword = viewModel::removePreferredKeyword,
+                onToggleFocusOnly = viewModel::toggleFocusOnlyOnInterests,
+                onResetLearnedAffinities = viewModel::resetLearnedAffinities,
+                onOpenInterestPicker = { showInterestPickerManually = true }
             )
         }
 
@@ -250,11 +248,6 @@ fun WaveApp(
                 onImportModelFile = viewModel::importLocalModelFile,
                 onRunPaddleOcrSelfTest = viewModel::runPaddleOcrSelfTest,
                 onClearImportMessage = viewModel::clearImportMessage,
-                onExportDatabaseJson = viewModel::exportMarketDatabaseJson,
-                onExportDatabaseCsv = viewModel::exportMarketDatabaseCsv,
-                onReclassifyDatabase = viewModel::reclassifyLocalDatabase,
-                onPruneExpiredDatabase = viewModel::pruneExpiredLocalDatabase,
-                onClearDatabaseMessage = viewModel::clearDatabaseActionMessage,
                 onClearWaveHistory = viewModel::clearWaveHistory,
                 onStopAllAnalysis = viewModel::stopAllAnalysis,
                 onOpenLocalAiLab = { navController.navigate(WaveRoutes.LOCAL_AI_LAB) },
@@ -304,5 +297,21 @@ fun WaveApp(
                 }
             )
         }
+    }
+
+    // Fast, skippable 1-screen Interest & Restrictions Picker on first launch or from Settings
+    if (!uiState.config.hasCompletedInterestSetup || showInterestPickerManually) {
+        InterestSetupSheet(
+            initialPreferredTopicIds = uiState.config.preferredTopicIds,
+            initialBlockedTopicIds = uiState.config.blockedTopicIds,
+            onSave = { preferred, blocked ->
+                showInterestPickerManually = false
+                viewModel.completeInterestSetup(preferred, blocked)
+            },
+            onSkip = {
+                showInterestPickerManually = false
+                viewModel.skipInterestSetup()
+            }
+        )
     }
 }

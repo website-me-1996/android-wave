@@ -164,7 +164,8 @@ data class WaveWebFilterHooks(
     val filteringEnabled: Boolean,
     val onEvaluatePost: (postId: String, textSnippet: String) -> PostFilterDecision,
     val onAllowTopicTemporarily: (topicId: String) -> Unit,
-    val onExtractedFeedItem: ((itemJson: String, imageDataUrl: String?) -> Unit)? = null
+    val onExtractedFeedItem: ((itemJson: String, imageDataUrl: String?) -> Unit)? = null,
+    val onPassiveEngagement: ((topicId: String?, postText: String, delta: Float) -> Unit)? = null
 )
 
 /**
@@ -371,32 +372,45 @@ class WaveWebViewState(initialUrl: String) {
     /**
      * Triggers a real authenticated Like action on the matching DOM post inside Facebook mobile web.
      */
-    fun triggerLikeOnPost(postId: String, onResult: (Boolean) -> Unit) {
+    fun triggerLikeOnPost(
+        postId: String,
+        permalinkUrl: String = "",
+        onResult: (Boolean) -> Unit
+    ) {
         val view = webView ?: run {
             onResult(false)
             return
         }
         val escapedId = JSONObject.quote(postId)
+        val escapedUrl = JSONObject.quote(permalinkUrl)
         view.evaluateJavascript(
-            "window.__waveLikePost ? window.__waveLikePost($escapedId) : false"
+            "window.__waveLikePost ? window.__waveLikePost($escapedId, $escapedUrl) : false"
         ) { raw ->
             onResult(raw == "true")
         }
     }
 
     /**
-     * Attempts to submit a real authenticated comment directly onto the matching DOM post.
-     * Returns true if submitted inline, or false if the caller should open the post's focused comment view.
+     * Attempts to submit a real authenticated comment or nested reply directly onto the matching DOM post.
+     * Returns true if submitted inline, or false if Facebook requires manual confirmation in the browser.
      */
-    fun triggerCommentOnPost(postId: String, commentText: String, onResult: (Boolean) -> Unit) {
+    fun triggerCommentOnPost(
+        postId: String,
+        commentText: String,
+        permalinkUrl: String = "",
+        parentCommentId: String? = null,
+        onResult: (Boolean) -> Unit
+    ) {
         val view = webView ?: run {
             onResult(false)
             return
         }
         val escapedId = JSONObject.quote(postId)
+        val escapedUrl = JSONObject.quote(permalinkUrl)
+        val escapedParentId = JSONObject.quote(parentCommentId.orEmpty())
         val escapedComment = JSONObject.quote(commentText)
         view.evaluateJavascript(
-            "window.__waveSubmitComment ? window.__waveSubmitComment($escapedId, $escapedComment) : false"
+            "window.__waveSubmitComment ? window.__waveSubmitComment($escapedId, $escapedUrl, $escapedParentId, $escapedComment) : false"
         ) { raw ->
             onResult(raw == "true")
         }
@@ -918,8 +932,11 @@ private class WaveLocalDomBridge(
         val decision = hooks.onEvaluatePost(postId, textSnippet.take(800))
         return JSONObject()
             .put("action", decision.action.name)
+            .put("priorityBucket", decision.priorityBucket.name)
             .put("topicId", decision.topicId ?: "")
-            .put("topicTitle", decision.topicTitle ?: "موضوع متكرر")
+            .put("topicTitle", decision.topicTitle ?: decision.matchedCatalogTopicLabel ?: "موضوع متكرر")
+            .put("matchedCatalogTopicId", decision.matchedCatalogTopicId ?: "")
+            .put("matchedCatalogTopicLabel", decision.matchedCatalogTopicLabel ?: "")
             .put("reason", decision.reason)
             .toString()
     }
@@ -935,6 +952,15 @@ private class WaveLocalDomBridge(
     @JavascriptInterface
     fun allowTopic(topicId: String) {
         hooksProvider()?.onAllowTopicTemporarily?.invoke(topicId)
+    }
+
+    @JavascriptInterface
+    fun recordEngagement(topicId: String, postText: String, delta: Float) {
+        hooksProvider()?.onPassiveEngagement?.invoke(
+            topicId.takeIf { it.isNotBlank() },
+            postText.take(500),
+            delta
+        )
     }
 }
 
@@ -1061,16 +1087,43 @@ private const val WAVE_DOM_OBSERVER_JS = """
 
   function isExcludedPage() {
     var path = (window.location.pathname || '').toLowerCase();
-    return path.indexOf('/login') !== -1 ||
-           path.indexOf('/checkpoint') !== -1 ||
-           path.indexOf('/two_step') !== -1 ||
-           path.indexOf('/two_factor') !== -1 ||
-           path.indexOf('/recover') !== -1 ||
-           path.indexOf('/notifications') !== -1 ||
-           path.indexOf('/composer') !== -1 ||
-           path.indexOf('/messages') !== -1 ||
-           path.indexOf('/settings') !== -1 ||
-           path.indexOf('/reg') !== -1;
+    var search = (window.location.search || '').toLowerCase();
+    if (path.indexOf('/login') !== -1 ||
+        path.indexOf('/checkpoint') !== -1 ||
+        path.indexOf('/two_step') !== -1 ||
+        path.indexOf('/two_factor') !== -1 ||
+        path.indexOf('/recover') !== -1 ||
+        path.indexOf('/notifications') !== -1 ||
+        path.indexOf('/composer') !== -1 ||
+        path.indexOf('/messages') !== -1 ||
+        path.indexOf('/messenger') !== -1 ||
+        path.indexOf('/t/') !== -1 ||
+        path.indexOf('/settings') !== -1 ||
+        path.indexOf('/reg') !== -1 ||
+        path.indexOf('/stories') !== -1 ||
+        path.indexOf('/story.php') !== -1 ||
+        path.indexOf('/permalink') !== -1 ||
+        path.indexOf('/posts/') !== -1 ||
+        path.indexOf('/photo') !== -1 ||
+        path.indexOf('/comment') !== -1 ||
+        path.indexOf('/ufi/') !== -1) {
+      return true;
+    }
+    if (search.indexOf('story_fbid=') !== -1 ||
+        search.indexOf('comment_id=') !== -1 ||
+        search.indexOf('reply_comment_id=') !== -1 ||
+        search.indexOf('fbid=') !== -1) {
+      return true;
+    }
+    return false;
+  }
+
+  function clearAllOverlays() {
+    revealTopic(null);
+    var pills = document.querySelectorAll('.wave-boost-pill');
+    for (var i = 0; i < pills.length; i++) {
+      pills[i].remove();
+    }
   }
 
   function isInteractiveProtectedElement(el) {
@@ -1153,13 +1206,112 @@ private const val WAVE_DOM_OBSERVER_JS = """
     }
   }
 
-  window.__waveLikePost = function(postId) {
+  function cleanFbText(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/[\uE000-\uF8FF]/g, '')
+      .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
+      .replace(/\r/g, '')
+      .replace(/[ \t\u00A0]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function stripArabicDiacritics(str) {
+    if (!str) return '';
+    return String(str).replace(/[\u064B-\u065F\u0670]/g, '');
+  }
+
+  function normalizePermalinkKey(url) {
+    if (!url) return '';
     try {
-      var el = document.querySelector('[data-wave-post-id="' + postId + '"]');
+      var u = new URL(url, window.location.origin);
+      var story = u.searchParams.get('story_fbid') || u.searchParams.get('fbid') || u.searchParams.get('v') || '';
+      if (story) return story;
+      return u.pathname.replace(/\/+$/, '');
+    } catch (e) {
+      return String(url).split('?')[0].replace(/\/+$/, '');
+    }
+  }
+
+  function isCommentOrReplyContainer(el) {
+    if (!el) return true;
+    // Nested inside another article => comment or reply, NEVER a top-level feed post
+    if (el.parentElement && el.parentElement.closest('article, div[role="article"]')) {
+      return true;
+    }
+    var selfAria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+    if (/تعليق|Comment|رد\s+من|Reply\s+by/i.test(selfAria)) {
+      return true;
+    }
+    var selfSigil = (el.getAttribute && el.getAttribute('data-sigil')) || '';
+    if (/comment|ufi/i.test(selfSigil)) {
+      return true;
+    }
+    var ancestor = el.closest('[aria-label*="تعليق"], [aria-label*="Comment"], [aria-label*="رد"], [aria-label*="Reply"], [data-sigil*="comment"], [data-sigil*="ufi"]');
+    if (ancestor) {
+      return true;
+    }
+    if (el.closest('ul')) {
+      return true;
+    }
+    var rawStart = cleanFbText((el.innerText || '').substring(0, 140));
+    if (/^(?:تعليق\s+باسم|Comment\s+as|اكتب\s+تعليق|Write\s+a\s+comment)/i.test(rawStart)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isInsideCommentSubtree(node, rootEl) {
+    if (!node || node === rootEl) return false;
+    var cur = node;
+    while (cur && cur !== rootEl) {
+      if (cur.tagName === 'UL' || cur.tagName === 'FORM') return true;
+      var aria = (cur.getAttribute && cur.getAttribute('aria-label')) || '';
+      var sigil = (cur.getAttribute && cur.getAttribute('data-sigil')) || '';
+      if (cur.getAttribute && cur.getAttribute('role') === 'article') return true;
+      if (/تعليق|Comment|رد\s+من|Reply\s+by/i.test(aria) && cur !== node) return true;
+      if (/comment|ufi/i.test(sigil) && cur !== node) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function findPostElement(postId, permalinkUrl) {
+    if (postId) {
+      var direct = document.querySelector('[data-wave-post-id="' + postId.replace(/"/g, '\\"') + '"]');
+      if (direct) return direct;
+    }
+    var targetKey = normalizePermalinkKey(permalinkUrl);
+    if (targetKey && targetKey.length >= 4) {
+      var allPosts = document.querySelectorAll('[data-wave-post-id]');
+      for (var i = 0; i < allPosts.length; i++) {
+        var el = allPosts[i];
+        var storedUrl = el.getAttribute('data-wave-permalink') || '';
+        if (storedUrl && normalizePermalinkKey(storedUrl) === targetKey) {
+          return el;
+        }
+        var links = el.querySelectorAll('a[href]');
+        for (var j = 0; j < links.length; j++) {
+          if (normalizePermalinkKey(links[j].href) === targetKey) {
+            return el;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  window.__waveLikePost = function(postId, permalinkUrl) {
+    try {
+      var el = findPostElement(postId, permalinkUrl);
       if (!el) return false;
       var likeSelectors = [
         '[role="button"][aria-label*="أعجبني"]',
+        '[role="button"][aria-label*="إلغاء الإعجاب"]',
         '[role="button"][aria-label*="Like"]',
+        '[role="button"][aria-label*="Unlike"]',
+        '[role="button"][aria-label*="Remove Like"]',
         'a[aria-label*="أعجبني"]',
         'a[aria-label*="Like"]',
         'button[aria-label*="أعجبني"]',
@@ -1168,17 +1320,21 @@ private const val WAVE_DOM_OBSERVER_JS = """
         'a[data-sigil*="like"]'
       ];
       for (var i = 0; i < likeSelectors.length; i++) {
-        var btn = el.querySelector(likeSelectors[i]);
-        if (btn) {
-          btn.click();
-          return true;
+        var candidates = el.querySelectorAll(likeSelectors[i]);
+        for (var c = 0; c < candidates.length; c++) {
+          if (!isInsideCommentSubtree(candidates[c], el)) {
+            candidates[c].click();
+            return true;
+          }
         }
       }
       var allButtons = el.querySelectorAll('a, button, div[role="button"], span[role="button"]');
       for (var j = 0; j < allButtons.length; j++) {
-        var txt = (allButtons[j].innerText || '').trim();
-        if (txt === 'أعجبني' || txt === 'Like' || txt === 'أحببته') {
-          allButtons[j].click();
+        var btn = allButtons[j];
+        if (isInsideCommentSubtree(btn, el)) continue;
+        var txt = cleanFbText(btn.innerText || '');
+        if (txt === 'أعجبني' || txt === 'Like' || txt === 'أحببته' || txt === 'إلغاء الإعجاب') {
+          btn.click();
           return true;
         }
       }
@@ -1186,31 +1342,177 @@ private const val WAVE_DOM_OBSERVER_JS = """
     return false;
   };
 
-  window.__waveSubmitComment = function(postId, commentText) {
+  window.__waveSubmitComment = function(postId, permalinkUrl, parentCommentId, commentText) {
     try {
-      var el = document.querySelector('[data-wave-post-id="' + postId + '"]');
+      var el = findPostElement(postId, permalinkUrl);
       if (!el || !commentText) return false;
-      var input = el.querySelector('textarea, input[type="text"], div[contenteditable="true"][role="textbox"]');
-      if (!input) {
-        var commentBtn = el.querySelector('[aria-label*="تعليق"], [aria-label*="Comment"], a[href*="#footer_action_list"]');
-        if (commentBtn) commentBtn.click();
-        return false;
+
+      var scopeEl = el;
+      if (parentCommentId) {
+        var commentNode = el.querySelector('[data-wave-comment-id="' + String(parentCommentId).replace(/"/g, '\\"') + '"]');
+        if (commentNode) {
+          scopeEl = commentNode;
+          var replyBtns = commentNode.querySelectorAll('a, button, div[role="button"], span[role="button"]');
+          for (var r = 0; r < replyBtns.length; r++) {
+            var rTxt = cleanFbText(replyBtns[r].innerText || '');
+            var rAria = cleanFbText(replyBtns[r].getAttribute('aria-label') || '');
+            if (rTxt === 'رد' || rTxt === 'Reply' || /^(?:رد|Reply)\b/i.test(rAria)) {
+              replyBtns[r].click();
+              break;
+            }
+          }
+        }
       }
+
+      var input = scopeEl.querySelector('textarea, input[type="text"], div[contenteditable="true"][role="textbox"]')
+        || el.querySelector('textarea, input[type="text"], div[contenteditable="true"][role="textbox"]');
+
+      if (!input) {
+        var commentBtn = el.querySelector('[role="button"][aria-label*="تعليق"], [role="button"][aria-label*="Comment"], a[href*="#footer_action_list"], [data-sigil*="comment-button"]');
+        if (commentBtn) {
+          commentBtn.click();
+          input = el.querySelector('textarea, input[type="text"], div[contenteditable="true"][role="textbox"]');
+        }
+      }
+
+      if (!input) return false;
+
       input.focus();
       if (input.isContentEditable) {
         input.innerText = commentText;
       } else {
-        input.value = commentText;
+        var nativeSetter = Object.getOwnPropertyDescriptor(
+          input.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype,
+          'value'
+        );
+        if (nativeSetter && nativeSetter.set) {
+          nativeSetter.set.call(input, commentText);
+        } else {
+          input.value = commentText;
+        }
       }
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      var submitBtn = el.querySelector('button[type="submit"], input[type="submit"], [aria-label*="إرسال"], [aria-label*="Send"], [aria-label*="نشر"]');
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+
+      var submitContainer = input.closest('form') || scopeEl || el;
+      var submitBtn = submitContainer.querySelector('button[type="submit"], input[type="submit"], [role="button"][aria-label*="إرسال"], [role="button"][aria-label*="Send"], [role="button"][aria-label*="نشر"], [role="button"][aria-label*="تعليق"], [role="button"][aria-label*="Post comment"]');
       if (submitBtn) {
         submitBtn.click();
+        setTimeout(scanArticles, 900);
         return true;
       }
+
+      var enterEv = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true });
+      input.dispatchEvent(enterEv);
+      setTimeout(scanArticles, 900);
+      return true;
     } catch (e) {}
     return false;
   };
+
+  function isNoiseLine(line, author, groupName, timestampLabel) {
+    if (!line) return true;
+    var trimmed = cleanFbText(line);
+    if (!trimmed) return true;
+    if (trimmed === author || trimmed === groupName || trimmed === timestampLabel) return true;
+
+    var noDiacritics = stripArabicDiacritics(trimmed).toLowerCase();
+    if (noDiacritics === 'ممول' || noDiacritics === 'اعلان ممول' || noDiacritics === 'sponsored') return true;
+    if (/^(?:عرض\s+المزيد|عرض\s+أقل|see\s+more|see\s+less|تعرف\s+على\s+المزيد|learn\s+more|اقرأ\s+المزيد|read\s+more)$/i.test(noDiacritics)) return true;
+    if (/^(?:تعليق\s+باسم|comment\s+as|اكتب\s+تعليق|write\s+a\s+comment)/i.test(noDiacritics)) return true;
+    if (/^(?:أعجبني|اعجبني|إعجاب|اعجاب|تعليق|تعليقات|مشاركة|مشاركات|إرسال|ارسال|رد|متابعة|انضمام|عرض\s+الكل|عرض\s+التعليقات|like|comment|comments|share|shares|send|reply|follow|join)$/i.test(noDiacritics)) return true;
+    if (/^(?:[\d.,\s]+[KkMmألف]?)$/.test(trimmed)) return true;
+    if (/^(?:[\d.,]+[KkMmألف]?\s*(?:إعجاب|اعجاب|تعليق|تعليقات|مشاركة|مشاركات|مشاهدة|like|likes|comment|comments|share|shares|views?))$/i.test(noDiacritics)) return true;
+    if (/^[·•|.,\-–—\s]+$/.test(trimmed)) return true;
+    if (author && trimmed.indexOf(author) === 0 && timestampLabel && trimmed.indexOf(timestampLabel) !== -1 && trimmed.length <= author.length + timestampLabel.length + 12) return true;
+    return false;
+  }
+
+  function extractTimestamp(text) {
+    var cleaned = cleanFbText(text);
+    var m = cleaned.match(/(منذ\s+[^\n·•|]{2,18}|\b\d+\s*(?:دقيقة|دقائق|ساعة|ساعات|يوم|أيام|أسبوع|شهر|د|س|ي|أ|ش)\b|\b\d+\s*[mhdw]\b|الآن|أمس|Just\s+now|Yesterday)/i);
+    return m ? cleanFbText(m[1]) : '';
+  }
+
+  function extractCommentItem(commentEl, prefix, idx) {
+    var raw = cleanFbText(commentEl.innerText || '');
+    if (raw.length < 2) return null;
+
+    var cId = commentEl.getAttribute('data-wave-comment-id') || ('cmt_' + hashString(prefix + '_' + raw.substring(0, 120) + '_' + idx));
+    commentEl.setAttribute('data-wave-comment-id', cId);
+
+    var authorNode = commentEl.querySelector('a[role="link"] span, a[role="link"], strong, h3, h4');
+    var author = cleanFbText(authorNode ? authorNode.innerText : '');
+    if (!author || author.length > 48) {
+      var firstLine = raw.split('\n')[0] || '';
+      author = cleanFbText(firstLine).substring(0, 48);
+    }
+    if (!author) author = 'مستخدم';
+
+    // Clone to remove nested reply nodes when reading this comment's own text
+    var clone = commentEl.cloneNode(true);
+    var nested = clone.querySelectorAll('ul, article, div[role="article"], form');
+    for (var n = 0; n < nested.length; n++) {
+      if (nested[n] !== clone) nested[n].remove();
+    }
+    var ownRaw = cleanFbText(clone.innerText || raw);
+    var ts = extractTimestamp(ownRaw);
+
+    var lines = ownRaw.split('\n').map(cleanFbText).filter(function(l) {
+      if (isNoiseLine(l, author, '', ts)) return false;
+      if (l === 'عرض الردود' || l === 'إخفاء الردود' || /^عرض\s+\d+\s+رد/i.test(l) || /^view\s+\d+\s+repl/i.test(l)) return false;
+      return true;
+    });
+    var text = lines.join('\n').trim();
+    if (text.length > 420) text = text.substring(0, 420);
+    if (!text) return null;
+
+    return {
+      id: cId,
+      author: author,
+      text: text,
+      timestampLabel: ts,
+      replies: []
+    };
+  }
+
+  function extractNestedComments(el, postId) {
+    var result = [];
+    var seenIds = {};
+    try {
+      var candidates = el.querySelectorAll(
+        'div[role="article"][aria-label*="تعليق"], div[role="article"][aria-label*="Comment"], li[data-sigil*="comment"], div[data-sigil="comment"]'
+      );
+      for (var i = 0; i < candidates.length && result.length < 25; i++) {
+        var node = candidates[i];
+        // Skip nested replies in top-level pass
+        var parentComment = node.parentElement && node.parentElement.closest(
+          'div[role="article"][aria-label*="تعليق"], div[role="article"][aria-label*="Comment"], li[data-sigil*="comment"], div[data-sigil="comment"]'
+        );
+        if (parentComment && el.contains(parentComment)) continue;
+
+        var parsed = extractCommentItem(node, postId + '_c', i);
+        if (!parsed || seenIds[parsed.id]) continue;
+        seenIds[parsed.id] = true;
+
+        var replyNodes = node.querySelectorAll(
+          'ul li, div[role="article"][aria-label*="رد"], div[role="article"][aria-label*="Reply"], div[role="article"][aria-label*="تعليق"], div[role="article"][aria-label*="Comment"]'
+        );
+        var replies = [];
+        for (var r = 0; r < replyNodes.length && replies.length < 10; r++) {
+          var rNode = replyNodes[r];
+          if (rNode === node) continue;
+          var rParsed = extractCommentItem(rNode, parsed.id + '_r', r);
+          if (!rParsed || rParsed.id === parsed.id || seenIds[rParsed.id]) continue;
+          seenIds[rParsed.id] = true;
+          replies.push(rParsed);
+        }
+        parsed.replies = replies;
+        result.push(parsed);
+      }
+    } catch (e) {}
+    return result;
+  }
 
   function extractBackgroundImageUrl(node) {
     try {
@@ -1225,15 +1527,27 @@ private const val WAVE_DOM_OBSERVER_JS = """
   }
 
   function extractStructuredItem(el, postId, rawText) {
-    var lines = rawText.split('\n').map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
+    var cleanRaw = cleanFbText(rawText);
+
+    // Build a comment-stripped clone so comment/reply text NEVER leaks into bodyText
+    var ownClone = el.cloneNode(true);
+    var stripNodes = ownClone.querySelectorAll('ul, [aria-label*="تعليق"], [aria-label*="Comment"], [aria-label*="رد"], [aria-label*="Reply"], [data-sigil*="comment"], [data-sigil*="ufi"], form');
+    for (var s = 0; s < stripNodes.length; s++) {
+      if (stripNodes[s] !== ownClone) stripNodes[s].remove();
+    }
+    var ownText = cleanFbText(ownClone.innerText || cleanRaw);
+    var lines = ownText.split('\n').map(cleanFbText).filter(function(s) { return s.length > 0; });
+
     var headerLink = el.querySelector('h3 a, h4 a, strong a, header a[href], a[role="link"] strong');
-    var author = (headerLink && headerLink.innerText ? headerLink.innerText.trim() : '') || (lines[0] || 'منشور فيسبوك');
+    var author = cleanFbText(headerLink && headerLink.innerText ? headerLink.innerText : '') || (lines[0] || 'منشور فيسبوك');
+    author = author.replace(/\s*[·•]\s*(?:متابعة|Follow).*$/i, '').trim();
     if (author.length > 56) author = author.substring(0, 56);
 
     var groupLinks = el.querySelectorAll('a[href*="/groups/"]');
     var groupName = '';
     for (var g = 0; g < groupLinks.length; g++) {
-      var candidateG = (groupLinks[g].innerText || '').trim();
+      if (isInsideCommentSubtree(groupLinks[g], el)) continue;
+      var candidateG = cleanFbText(groupLinks[g].innerText || '');
       if (candidateG.length >= 2 && candidateG.length <= 72 && candidateG !== author) {
         groupName = candidateG;
         break;
@@ -1242,6 +1556,12 @@ private const val WAVE_DOM_OBSERVER_JS = """
 
     var permalinkAnchor = el.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/watch/"], a[href*="/videos/"], a[href*="/story.php"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/photo"]');
     var permalinkUrl = (permalinkAnchor && permalinkAnchor.href) ? permalinkAnchor.href : window.location.href;
+    el.setAttribute('data-wave-permalink', permalinkUrl);
+
+    // Sponsored / Ad detection (Arabic with/without diacritics + English)
+    var headerSample = stripArabicDiacritics(lines.slice(0, 6).join(' ')).toLowerCase();
+    var sponsoredNode = el.querySelector('a[href*="/ads/about"], a[aria-label*="Sponsored"], a[aria-label*="ممول"], span[aria-label*="Sponsored"], span[aria-label*="ممول"]');
+    var isSponsored = !!(sponsoredNode || /\b(?:sponsored|ممول|إعلان\s+ممول|اعلان\s+ممول)\b/i.test(headerSample));
 
     var videoEl = el.querySelector('video');
     var isReel = !!(
@@ -1253,7 +1573,7 @@ private const val WAVE_DOM_OBSERVER_JS = """
       isReel ||
       el.querySelector('a[href*="/watch/"], a[href*="/videos/"], [data-sigil*="inlineVideo"], [data-store*="videoID"], [aria-label*="Play"], [aria-label*="تشغيل"], [aria-label*="فيديو"], [aria-label*="Video"]')
     );
-    var durationMatch = rawText.match(/\b(\d{1,2}:\d{2}(?::\d{2})?)\b/);
+    var durationMatch = ownText.match(/\b(\d{1,2}:\d{2}(?::\d{2})?)\b/);
     var videoDuration = hasVideo ? (durationMatch ? durationMatch[1] : (isReel ? 'ريلز' : 'فيديو')) : '';
     var videoStreamUrl = (videoEl && (videoEl.currentSrc || videoEl.src)) ? (videoEl.currentSrc || videoEl.src) : '';
 
@@ -1262,6 +1582,7 @@ private const val WAVE_DOM_OBSERVER_JS = """
     var bestArea = 0;
     for (var k = 0; k < imgCandidates.length; k++) {
       var im = imgCandidates[k];
+      if (isInsideCommentSubtree(im, el)) continue;
       var w = im.naturalWidth || im.clientWidth || 0;
       var h = im.naturalHeight || im.clientHeight || 0;
       var area = w * h;
@@ -1274,20 +1595,42 @@ private const val WAVE_DOM_OBSERVER_JS = """
     var imageUrl = bestImg ? bestImg.src : (posterUrl || extractBackgroundImageUrl(el));
     var imageDataUrl = bestImg ? captureVisibleImageDataUrl(bestImg) : '';
 
-    var timeMatch = rawText.match(/(منذ\s+[^\n·•]{2,18}|\b\d+\s*[mhd]\b|\b\d+\s*(?:د|س|ي)\b)/i);
-    var timestampLabel = timeMatch ? timeMatch[1].trim() : 'الآن';
+    var timestampLabel = extractTimestamp(lines.slice(0, 6).join(' ')) || extractTimestamp(ownText) || 'الآن';
 
-    var likesMatch = rawText.match(/(\d+(?:[.,]\d+)?[KkMmألف]*)\s*(?:إعجاب|أعجبني|Like|تفاعل)/i);
-    var commentsMatch = rawText.match(/(\d+(?:[.,]\d+)?[KkMmألف]*)\s*(?:تعليق|تعليقات|Comment)/i);
+    var normRawForCounts = stripArabicDiacritics(cleanRaw);
+    var likesMatch = normRawForCounts.match(/(\d+(?:[.,]\d+)?[KkMmألف]*)\s*(?:إعجاب|اعجاب|أعجبني|اعجبني|Like|تفاعل)/i);
+    var commentsMatch = normRawForCounts.match(/(\d+(?:[.,]\d+)?[KkMmألف]*)\s*(?:تعليق|تعليقات|Comment)/i);
+    var sharesMatch = normRawForCounts.match(/(\d+(?:[.,]\d+)?[KkMmألف]*)\s*(?:مشاركة|مشاركات|Share)/i);
+
+    // Check active liked state on post's own Like button
+    var isLiked = false;
+    var likeBtns = el.querySelectorAll('[role="button"][aria-pressed], a[data-sigil*="like"], [aria-label*="إلغاء الإعجاب"], [aria-label*="Remove Like"], [aria-label*="Unlike"]');
+    for (var lb = 0; lb < likeBtns.length; lb++) {
+      var lNode = likeBtns[lb];
+      if (isInsideCommentSubtree(lNode, el)) continue;
+      var lAria = cleanFbText(lNode.getAttribute('aria-label') || '');
+      if (lNode.getAttribute('aria-pressed') === 'true' && /أعجبني|إعجاب|Like/i.test(lAria)) {
+        isLiked = true;
+        break;
+      }
+      if (/إلغاء الإعجاب|Remove Like|Unlike/i.test(lAria)) {
+        isLiked = true;
+        break;
+      }
+    }
 
     var bodyLines = lines.filter(function(l) {
-      if (l === author || l === groupName || l === timestampLabel) return false;
-      if (l === 'أعجبني' || l === 'تعليق' || l === 'مشاركة' || l === 'Like' || l === 'Comment' || l === 'Share' || l === 'متابعة' || l === 'Follow') return false;
-      return l.length > 2;
+      return !isNoiseLine(l, author, groupName, timestampLabel);
     });
+    // Remove leading duplicate author/group/time header lines
+    while (bodyLines.length > 0 && (bodyLines[0] === author || bodyLines[0] === timestampLabel || bodyLines[0] === groupName)) {
+      bodyLines.shift();
+    }
     var bodyText = bodyLines.join('\n').trim();
-    if (bodyText.length < 10 && !hasVideo) bodyText = rawText;
-    if (bodyText.length > 750) bodyText = bodyText.substring(0, 750);
+    if (bodyText.length > 900) bodyText = bodyText.substring(0, 900);
+
+    var extractedComments = extractNestedComments(el, postId);
+    var commentsLabel = commentsMatch ? commentsMatch[1] : (extractedComments.length > 0 ? String(extractedComments.length) : '');
 
     var kind = 'POST';
     if (hasVideo) {
@@ -1311,113 +1654,230 @@ private const val WAVE_DOM_OBSERVER_JS = """
       isReel: isReel,
       videoStreamUrl: videoStreamUrl,
       likesLabel: likesMatch ? likesMatch[1] : '',
-      commentsLabel: commentsMatch ? commentsMatch[1] : '',
+      commentsLabel: commentsLabel,
+      sharesLabel: sharesMatch ? sharesMatch[1] : '',
+      isLiked: isLiked,
+      isSponsored: isSponsored,
+      comments: extractedComments,
       kind: kind
     };
-    return { itemJson: JSON.stringify(itemObj), imageDataUrl: imageDataUrl };
+    return { itemJson: JSON.stringify(itemObj), imageDataUrl: imageDataUrl, itemObj: itemObj };
+  }
+
+  function isRealTopLevelFeedPost(el, rawText, isSponsoredHint) {
+    if (isCommentOrReplyContainer(el)) return false;
+
+    var hasLike = false;
+    var hasComment = false;
+    var hasShare = false;
+    var hasReply = false;
+
+    var actionNodes = el.querySelectorAll('a, button, div[role="button"], span[role="button"]');
+    for (var i = 0; i < actionNodes.length; i++) {
+      var node = actionNodes[i];
+      if (isInsideCommentSubtree(node, el)) continue;
+      var txt = stripArabicDiacritics(cleanFbText(node.innerText || '')).toLowerCase();
+      var aria = stripArabicDiacritics(cleanFbText(node.getAttribute('aria-label') || '')).toLowerCase();
+      var href = (node.getAttribute('href') || '').toLowerCase();
+
+      if (txt === 'اعجبني' || txt === 'أعجبني' || txt === 'like' || txt === 'اعجاب' || aria.indexOf('اعجبني') !== -1 || aria.indexOf('أعجبني') !== -1 || aria.indexOf('like') !== -1 || href.indexOf('/a/like.php') !== -1) {
+        hasLike = true;
+      }
+      if (txt === 'تعليق' || txt === 'comment' || aria.indexOf('تعليق') !== -1 || aria.indexOf('comment') !== -1) {
+        hasComment = true;
+      }
+      if (txt === 'مشاركة' || txt === 'مشاركه' || txt === 'share' || aria.indexOf('مشاركة') !== -1 || aria.indexOf('مشاركه') !== -1 || aria.indexOf('share') !== -1 || href.indexOf('/sharer') !== -1) {
+        hasShare = true;
+      }
+      if (txt === 'رد' || txt === 'reply' || /^رد\b|^reply\b/.test(aria)) {
+        hasReply = true;
+      }
+    }
+
+    // Comments have Like + Reply and NEVER Share
+    if (hasReply && !hasShare) return false;
+
+    // Sponsored / Ad cards are valid top-level feed posts even if action labels differ
+    if (isSponsoredHint) return true;
+    var normHead = stripArabicDiacritics(cleanFbText((rawText || '').substring(0, 220))).toLowerCase();
+    if (el.querySelector('a[href*="/ads/about"], a[aria-label*="Sponsored"], a[aria-label*="ممول"]') ||
+        /\b(?:sponsored|ممول|اعلان\s+ممول)\b/.test(normHead)) {
+      return true;
+    }
+
+    // Real feed posts carry a post action bar (Like + Comment + Share)
+    return hasLike && hasComment && hasShare;
+  }
+
+  function injectBoostBadge(el) {
+    if (!el || el.querySelector('.wave-boost-pill')) return;
+    var pill = document.createElement('div');
+    pill.className = 'wave-boost-pill';
+    pill.setAttribute('dir', 'rtl');
+    pill.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:6px 12px 2px 12px;padding:3px 10px;border-radius:999px;background:rgba(0,84,57,0.10);color:#005439;font-family:sans-serif;font-size:11.5px;font-weight:700;pointer-events:none;border:1px solid rgba(0,84,57,0.22);';
+    pill.innerText = '✨ من اهتماماتك';
+    if (el.firstChild) {
+      el.insertBefore(pill, el.firstChild);
+    } else {
+      el.appendChild(pill);
+    }
+  }
+
+  function renderCollapsedWaveBanner(el, postId, idx, res) {
+    var origDisplay = el.style.display || '';
+    var bannerId = 'wave_banner_' + postId + '_' + idx;
+    el.setAttribute('data-wave-orig-display', origDisplay);
+    el.setAttribute('data-wave-collapsed', '1');
+    el.setAttribute('data-wave-topic-id', res.topicId || '');
+    el.setAttribute('data-wave-banner-id', bannerId);
+    el.style.display = 'none';
+
+    var existingBanner = document.getElementById(bannerId);
+    if (existingBanner) existingBanner.remove();
+
+    var isTopicOrFocusBlock = res.priorityBucket === 'BLOCKED_TOPIC' ||
+      (res.reason && (res.reason.indexOf('أُخفي منشور') !== -1 || res.reason.indexOf('اهتماماتي فقط') !== -1));
+    var topicLabel = res.matchedCatalogTopicLabel || res.topicTitle || 'موضوع محظور';
+
+    var banner = document.createElement('div');
+    banner.id = bannerId;
+    banner.className = 'wave-banner';
+    banner.setAttribute('dir', 'rtl');
+    banner.style.cssText = 'margin:8px 10px;padding:12px 14px;border-radius:14px;background:#F7FAF5;color:#191C1A;border:1px solid #BFC9C1;font-family:sans-serif;font-size:13px;line-height:1.5;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;';
+
+    var textCol = document.createElement('div');
+    textCol.style.cssText = 'flex:1;min-width:160px;';
+
+    var titleEl = document.createElement('div');
+    titleEl.style.cssText = 'font-weight:700;color:#191C1A;font-size:12.5px;';
+    titleEl.innerText = isTopicOrFocusBlock
+      ? (res.reason || ('أُخفي منشور (' + topicLabel + ') — باقي منشورات الكاتب ظاهرة'))
+      : ('تم تقليل منشور متشابه عن ' + topicLabel);
+    textCol.appendChild(titleEl);
+    banner.appendChild(textCol);
+
+    var row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;';
+
+    var showBtn = document.createElement('button');
+    showBtn.type = 'button';
+    showBtn.innerText = 'عرض المنشور';
+    showBtn.style.cssText = 'padding:6px 12px;border-radius:999px;border:1px solid #005439;background:#FFFFFF;color:#005439;font-size:12px;font-weight:700;cursor:pointer;';
+    showBtn.onclick = function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      revealElement(el);
+    };
+    row.appendChild(showBtn);
+
+    if (!isTopicOrFocusBlock && res.topicId) {
+      var allowBtn = document.createElement('button');
+      allowBtn.type = 'button';
+      allowBtn.innerText = 'السماح مؤقتًا';
+      allowBtn.style.cssText = 'padding:6px 10px;border-radius:999px;border:none;background:transparent;color:#904D00;font-size:11.5px;font-weight:600;cursor:pointer;';
+      allowBtn.onclick = function(ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (window.WaveLocalBridge && window.WaveLocalBridge.allowTopic) {
+          window.WaveLocalBridge.allowTopic(res.topicId);
+        }
+        revealTopic(res.topicId);
+      };
+      row.appendChild(allowBtn);
+    }
+
+    banner.appendChild(row);
+    if (el.parentNode) {
+      el.parentNode.insertBefore(banner, el);
+    }
   }
 
   function scanArticles() {
     if (!window.WaveLocalBridge) return;
-    if (isExcludedPage()) return;
+    if (isExcludedPage()) {
+      clearAllOverlays();
+      return;
+    }
 
     var candidates = document.querySelectorAll('article, div[role="article"], div[data-tracking-duration-id]');
     candidates.forEach(function(el, idx) {
-      if (el.getAttribute('data-wave-checked') === '1') return;
       if (isInteractiveProtectedElement(el)) return;
 
-      var text = (el.innerText || '').trim();
+      var text = cleanFbText(el.innerText || '');
       var hasMediaVideo = !!(el.querySelector('video, a[href*="/reel/"], a[href*="/watch/"], a[href*="/videos/"]'));
       if (text.length < 24 && !hasMediaVideo) return;
 
-      el.setAttribute('data-wave-checked', '1');
-      var seedStr = (text.substring(0, 180) || '') + '_' + (hasMediaVideo ? 'vid' : 'txt') + '_' + idx;
-      var postId = 'fb_' + hashString(seedStr);
-      el.setAttribute('data-wave-post-id', postId);
+      if (!isRealTopLevelFeedPost(el, text, false)) return;
 
+      // Reuse stable postId on rescan so updated comments/likes stay bound to the same post
+      var postId = el.getAttribute('data-wave-post-id');
+      var alreadyChecked = el.getAttribute('data-wave-checked') === '1';
+      if (!postId) {
+        var seedStr = (text.substring(0, 180) || '') + '_' + (hasMediaVideo ? 'vid' : 'txt') + '_' + idx;
+        postId = 'fb_' + hashString(seedStr);
+        el.setAttribute('data-wave-post-id', postId);
+      }
+
+      if (!alreadyChecked) {
+        el.setAttribute('data-wave-checked', '1');
+      }
+
+      var extracted = null;
       try {
-        var extracted = extractStructuredItem(el, postId, text);
+        extracted = extractStructuredItem(el, postId, text);
         if (window.WaveLocalBridge.reportVisiblePost) {
           window.WaveLocalBridge.reportVisiblePost(extracted.itemJson, extracted.imageDataUrl);
         }
       } catch (e) {}
 
-      if (!window.__waveFilteringEnabled) return;
+      if (alreadyChecked || !window.__waveFilteringEnabled) return;
+
+      // Send ONLY clean post body text (never raw comments, author headers, or UI chrome)
+      var cleanBody = (extracted && extracted.itemObj && extracted.itemObj.text) ? extracted.itemObj.text : '';
+      var isSponsored = !!(extracted && extracted.itemObj && extracted.itemObj.isSponsored);
+      var snippetForEngine = isSponsored ? (cleanBody + '\nممول sponsored') : cleanBody;
+      if (!snippetForEngine || snippetForEngine.trim().length < 10) return;
+
+      el.setAttribute('data-wave-clean-text', cleanBody.substring(0, 420));
 
       try {
-        var resJson = window.WaveLocalBridge.analyzeSnippet(postId, text);
+        var resJson = window.WaveLocalBridge.analyzeSnippet(postId, snippetForEngine);
         var res = JSON.parse(resJson);
+        if (res.matchedCatalogTopicId) {
+          el.setAttribute('data-wave-catalog-topic-id', res.matchedCatalogTopicId);
+        }
         if (res.action === 'COLLAPSE') {
-          var origDisplay = el.style.display || '';
-          var bannerId = 'wave_banner_' + postId + '_' + idx;
-          el.setAttribute('data-wave-orig-display', origDisplay);
-          el.setAttribute('data-wave-collapsed', '1');
-          el.setAttribute('data-wave-topic-id', res.topicId || '');
-          el.setAttribute('data-wave-banner-id', bannerId);
-          el.style.display = 'none';
-
-          var banner = document.createElement('div');
-          banner.id = bannerId;
-          banner.setAttribute('dir', 'rtl');
-          banner.style.cssText = 'margin:10px 8px;padding:14px 16px;border-radius:16px;background:#FFFFFF;color:#191C1A;border:1.5px solid #904D00;font-family:sans-serif;font-size:13.5px;line-height:1.55;box-shadow:0 2px 10px rgba(0,0,0,0.04);';
-
-          var titleEl = document.createElement('div');
-          titleEl.style.cssText = 'font-weight:700;margin-bottom:4px;color:#191C1A;';
-          titleEl.innerText = 'تم تقليل منشور متشابه عن ' + (res.topicTitle || 'موضوع متكرر');
-          banner.appendChild(titleEl);
-
-          var subEl = document.createElement('div');
-          subEl.style.cssText = 'font-size:12px;color:#3F4943;margin-bottom:10px;';
-          subEl.innerText = 'تم الاحتفاظ بالمنشور الأحدث إفادة وتطبيق وضع القراءة الهادئة.';
-          banner.appendChild(subEl);
-
-          var row = document.createElement('div');
-          row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
-
-          var keepBtn = document.createElement('button');
-          keepBtn.type = 'button';
-          keepBtn.innerText = 'استمرار الفلترة';
-          keepBtn.style.cssText = 'padding:7px 14px;border-radius:999px;border:none;background:#005439;color:#FFFFFF;font-size:12px;font-weight:700;';
-          keepBtn.onclick = function(ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            banner.style.opacity = '0.72';
-          };
-
-          var showBtn = document.createElement('button');
-          showBtn.type = 'button';
-          showBtn.innerText = 'عرض الكل';
-          showBtn.style.cssText = 'padding:7px 14px;border-radius:999px;border:1px solid #BFC9C1;background:#FFFFFF;color:#191C1A;font-size:12px;font-weight:600;';
-          showBtn.onclick = function(ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            revealElement(el);
-          };
-
-          var allowBtn = document.createElement('button');
-          allowBtn.type = 'button';
-          allowBtn.innerText = 'السماح مؤقتًا';
-          allowBtn.style.cssText = 'padding:7px 10px;border-radius:999px;border:none;background:transparent;color:#904D00;font-size:12px;font-weight:600;';
-          allowBtn.onclick = function(ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            if (res.topicId && window.WaveLocalBridge && window.WaveLocalBridge.allowTopic) {
-              window.WaveLocalBridge.allowTopic(res.topicId);
-            }
-            revealTopic(res.topicId);
-          };
-
-          row.appendChild(keepBtn);
-          row.appendChild(showBtn);
-          row.appendChild(allowBtn);
-          banner.appendChild(row);
-
-          if (el.parentNode) {
-            el.parentNode.insertBefore(banner, el);
-          }
+          renderCollapsedWaveBanner(el, postId, idx, res);
+        } else if (res.priorityBucket === 'BOOSTED_INTEREST') {
+          injectBoostBadge(el);
         }
       } catch (e) {}
     });
+  }
+
+  // Strictly passive listener: learns user topic affinity from real Facebook Like/Comment taps (zero automation)
+  if (!window.__wavePassiveListenerAttached) {
+    window.__wavePassiveListenerAttached = true;
+    document.addEventListener('click', function(ev) {
+      try {
+        if (!window.WaveLocalBridge || !window.WaveLocalBridge.recordEngagement) return;
+        var target = ev.target;
+        if (!target || !target.closest) return;
+        if (target.closest('.wave-banner')) return;
+        var postEl = target.closest('[data-wave-post-id]');
+        if (!postEl) return;
+        var actionBtn = target.closest('a, button, div[role="button"], span[role="button"]');
+        if (!actionBtn || isInsideCommentSubtree(actionBtn, postEl)) return;
+        var txt = stripArabicDiacritics(cleanFbText(actionBtn.innerText || '')).toLowerCase();
+        var aria = stripArabicDiacritics(cleanFbText(actionBtn.getAttribute('aria-label') || '')).toLowerCase();
+        var isLike = txt === 'اعجبني' || txt === 'أعجبني' || txt === 'like' || aria.indexOf('اعجبني') !== -1 || aria.indexOf('أعجبني') !== -1 || aria.indexOf('like') !== -1;
+        var isComment = txt === 'تعليق' || txt === 'comment' || aria.indexOf('تعليق') !== -1 || aria.indexOf('comment') !== -1;
+        if (!isLike && !isComment) return;
+        var topicId = postEl.getAttribute('data-wave-catalog-topic-id') || '';
+        var cleanText = postEl.getAttribute('data-wave-clean-text') || '';
+        window.WaveLocalBridge.recordEngagement(topicId, cleanText, isComment ? 0.20 : 0.15);
+      } catch (e) {}
+    }, { capture: false, passive: true });
   }
 
   scanArticles();

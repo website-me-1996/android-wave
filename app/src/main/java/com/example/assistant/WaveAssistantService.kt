@@ -24,6 +24,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.WavePreferencesRepository
 import com.example.domain.model.FeedPost
 import com.example.domain.model.FeedSourceType
 import com.example.domain.model.FilteringConfig
@@ -92,6 +93,10 @@ class WaveAssistantService : Service() {
     private var captureHandler: Handler? = null
     private var samplingJob: Job? = null
     private var overlayObserverJob: Job? = null
+    private var configObserverJob: Job? = null
+    private var ocrInitJob: Job? = null
+    @Volatile
+    private var currentConfig: FilteringConfig = FilteringConfig()
     private var overlayManager: FloatingWaveOverlayManager? = null
     private var ocrEngine: OnnxPaddleOcrEngine? = null
     private var frameCounter = 0
@@ -101,6 +106,12 @@ class WaveAssistantService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        configObserverJob?.cancel()
+        configObserverJob = serviceScope.launch {
+            WavePreferencesRepository(applicationContext).configFlow.collectLatest { cfg ->
+                currentConfig = cfg
+            }
+        }
         overlayManager = FloatingWaveOverlayManager(
             context = this,
             onPauseSession = { AssistantSessionBus.setPausedTemporarily(true) },
@@ -182,9 +193,9 @@ class WaveAssistantService : Service() {
         }, captureHandler)
 
         val (screenW, screenH, densityDpi) = resolveDisplayBounds()
-        // Downscaled virtual display resolution for low RAM & fast mid-range CPU hashing
-        val captureW = (screenW / 3).coerceIn(240, 480)
-        val captureH = (screenH / 3).coerceIn(400, 860)
+        // Downscaled virtual display resolution for legible Arabic OCR & low RAM usage
+        val captureW = (screenW / 2).coerceIn(360, 720)
+        val captureH = (screenH / 2).coerceIn(640, 1280)
 
         imageReader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
         virtualDisplay = projection.createVirtualDisplay(
@@ -209,9 +220,22 @@ class WaveAssistantService : Service() {
         }
 
         // Load local PaddleOCR model if available (strictly offline)
-        serviceScope.launch {
+        ocrInitJob?.cancel()
+        ocrInitJob = serviceScope.launch {
             val inventory = LocalModelRegistry(applicationContext).inspectInventory()
-            ocrEngine = OnnxPaddleOcrEngine(inventory.paddleOcrRecFile, inventory.paddleOcrDictFile)
+            val engine = OnnxPaddleOcrEngine(inventory.paddleOcrRecFile, inventory.paddleOcrDictFile)
+            if (!isActive) {
+                try {
+                    engine.close()
+                } catch (_: Throwable) {
+                }
+                return@launch
+            }
+            try {
+                ocrEngine?.close()
+            } catch (_: Throwable) {
+            }
+            ocrEngine = engine
             startThrottledSamplingLoop()
         }
     }
@@ -289,7 +313,7 @@ class WaveAssistantService : Service() {
                 sourceType = FeedSourceType.NATIVE_ASSISTANT_SESSION,
                 isSimulatedDemo = false
             )
-            val decision = engine.evaluateAsync(candidate, FilteringConfig())
+            val decision = engine.evaluateAsync(candidate, currentConfig)
             if (decision.topicId != null &&
                 decision.topicTitle != null &&
                 (decision.phase == FilteringPhase.REDUCED || decision.phase == FilteringPhase.LIMITED)
@@ -323,6 +347,7 @@ class WaveAssistantService : Service() {
     }
 
     private fun stopSessionAndSelf() {
+        ocrInitJob?.cancel()
         samplingJob?.cancel()
         overlayObserverJob?.cancel()
         serviceScope.launch(Dispatchers.Main) {
@@ -335,6 +360,9 @@ class WaveAssistantService : Service() {
     }
 
     private fun cleanupCaptureResources() {
+        ocrInitJob?.cancel()
+        ocrInitJob = null
+
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -370,6 +398,7 @@ class WaveAssistantService : Service() {
     override fun onDestroy() {
         overlayManager?.remove()
         cleanupCaptureResources()
+        configObserverJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }

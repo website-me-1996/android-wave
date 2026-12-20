@@ -97,7 +97,8 @@ class LocalPostOcrProcessor(
         postId: String,
         visibleText: String,
         imageDataUrl: String?,
-        config: FilteringConfig
+        config: FilteringConfig,
+        author: String = "منشور فيسبوك"
     ): Pair<PostFilterDecision, String> = withContext(Dispatchers.Default) {
         var extractedOcr = ""
         var imageHash: Long? = null
@@ -119,7 +120,7 @@ class LocalPostOcrProcessor(
 
         val candidate = FeedPost(
             id = postId,
-            author = "منشور فيسبوك",
+            author = author.ifBlank { "منشور فيسبوك" },
             sourceLabel = "قارئ فيسبوك المبتكر",
             timestampLabel = "الآن",
             text = visibleText.take(900),

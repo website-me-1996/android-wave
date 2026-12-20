@@ -51,6 +51,13 @@ class WavePreferencesRepository(private val context: Context) {
         val THEME_PREF = stringPreferencesKey("theme_pref")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val EXCLUDED_TOPICS = stringSetPreferencesKey("excluded_topics")
+        val BLOCKED_TOPICS = stringSetPreferencesKey("blocked_topics")
+        val BLOCKED_KEYWORDS = stringSetPreferencesKey("blocked_keywords")
+        val PREFERRED_TOPICS = stringSetPreferencesKey("preferred_topics")
+        val PREFERRED_KEYWORDS = stringSetPreferencesKey("preferred_keywords")
+        val FOCUS_ONLY_ON_INTERESTS = booleanPreferencesKey("focus_only_on_interests")
+        val TOPIC_AFFINITY_JSON = stringPreferencesKey("topic_affinity_json")
+        val HAS_COMPLETED_INTEREST_SETUP = booleanPreferencesKey("has_completed_interest_setup")
         val LIFETIME_ANALYZED = intPreferencesKey("lifetime_analyzed")
         val LIFETIME_COLLAPSED = intPreferencesKey("lifetime_collapsed")
         val SAVED_BOOKMARKS_JSON = stringPreferencesKey("saved_bookmarks_json")
@@ -59,27 +66,36 @@ class WavePreferencesRepository(private val context: Context) {
     }
 
     val configFlow: Flow<FilteringConfig> = context.waveDataStore.data.map { prefs ->
-        FilteringConfig(
-            filteringEnabled = prefs[Keys.FILTERING_ENABLED] ?: true,
-            preset = prefs[Keys.PRESET]?.let { runCatching { FilteringPreset.valueOf(it) }.getOrNull() }
-                ?: FilteringPreset.BALANCED,
-            triggerCountInWindow = prefs[Keys.TRIGGER_COUNT] ?: 4,
-            rollingWindowSize = prefs[Keys.WINDOW_SIZE] ?: 10,
-            reducedDurationMinutes = prefs[Keys.REDUCED_MINUTES] ?: 10,
-            limitedCooldownMinutes = prefs[Keys.LIMITED_COOLDOWN_MINUTES] ?: 30,
-            similarityThreshold = prefs[Keys.SIMILARITY_THRESHOLD] ?: 0.72f,
-            filterTextAndImages = prefs[Keys.FILTER_TEXT_IMAGES] ?: true,
-            filterContentPatterns = prefs[Keys.FILTER_PATTERNS] ?: true,
-            floatingHintsEnabled = prefs[Keys.FLOATING_HINTS] ?: true,
-            lowPowerMode = prefs[Keys.LOW_POWER_MODE] ?: false,
-            preferredMode = prefs[Keys.PREFERRED_MODE]?.let { runCatching { OperatingMode.valueOf(it) }.getOrNull() }
-                ?: OperatingMode.FILTERED_BROWSING,
-            themePreference = prefs[Keys.THEME_PREF]?.let { runCatching { ThemePreference.valueOf(it) }.getOrNull() }
-                ?: ThemePreference.SYSTEM,
-            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-            excludedTopicIds = prefs[Keys.EXCLUDED_TOPICS] ?: emptySet()
-        )
+        buildFilteringConfig(prefs)
     }
+
+    private fun buildFilteringConfig(prefs: Preferences): FilteringConfig = FilteringConfig(
+        filteringEnabled = prefs[Keys.FILTERING_ENABLED] ?: true,
+        preset = prefs[Keys.PRESET]?.let { runCatching { FilteringPreset.valueOf(it) }.getOrNull() }
+            ?: FilteringPreset.BALANCED,
+        triggerCountInWindow = prefs[Keys.TRIGGER_COUNT] ?: 4,
+        rollingWindowSize = prefs[Keys.WINDOW_SIZE] ?: 10,
+        reducedDurationMinutes = prefs[Keys.REDUCED_MINUTES] ?: 10,
+        limitedCooldownMinutes = prefs[Keys.LIMITED_COOLDOWN_MINUTES] ?: 30,
+        similarityThreshold = prefs[Keys.SIMILARITY_THRESHOLD] ?: 0.72f,
+        filterTextAndImages = prefs[Keys.FILTER_TEXT_IMAGES] ?: true,
+        filterContentPatterns = prefs[Keys.FILTER_PATTERNS] ?: true,
+        floatingHintsEnabled = prefs[Keys.FLOATING_HINTS] ?: true,
+        lowPowerMode = prefs[Keys.LOW_POWER_MODE] ?: false,
+        preferredMode = prefs[Keys.PREFERRED_MODE]?.let { runCatching { OperatingMode.valueOf(it) }.getOrNull() }
+            ?: OperatingMode.FILTERED_BROWSING,
+        themePreference = prefs[Keys.THEME_PREF]?.let { runCatching { ThemePreference.valueOf(it) }.getOrNull() }
+            ?: ThemePreference.SYSTEM,
+        onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+        excludedTopicIds = prefs[Keys.EXCLUDED_TOPICS] ?: emptySet(),
+        blockedTopicIds = prefs[Keys.BLOCKED_TOPICS] ?: emptySet(),
+        blockedKeywords = prefs[Keys.BLOCKED_KEYWORDS] ?: emptySet(),
+        preferredTopicIds = prefs[Keys.PREFERRED_TOPICS] ?: emptySet(),
+        preferredKeywords = prefs[Keys.PREFERRED_KEYWORDS] ?: emptySet(),
+        focusOnlyOnInterests = prefs[Keys.FOCUS_ONLY_ON_INTERESTS] ?: false,
+        topicAffinityScores = parseAffinityJson(prefs[Keys.TOPIC_AFFINITY_JSON]),
+        hasCompletedInterestSetup = prefs[Keys.HAS_COMPLETED_INTEREST_SETUP] ?: false
+    )
 
     val savedSummaryFlow: Flow<Pair<Int, Int>> = context.waveDataStore.data.map { prefs ->
         Pair(prefs[Keys.LIFETIME_ANALYZED] ?: 0, prefs[Keys.LIFETIME_COLLAPSED] ?: 0)
@@ -155,26 +171,7 @@ class WavePreferencesRepository(private val context: Context) {
 
     suspend fun updateConfig(transform: (FilteringConfig) -> FilteringConfig) {
         context.waveDataStore.edit { prefs ->
-            val current = FilteringConfig(
-                filteringEnabled = prefs[Keys.FILTERING_ENABLED] ?: true,
-                preset = prefs[Keys.PRESET]?.let { runCatching { FilteringPreset.valueOf(it) }.getOrNull() }
-                    ?: FilteringPreset.BALANCED,
-                triggerCountInWindow = prefs[Keys.TRIGGER_COUNT] ?: 4,
-                rollingWindowSize = prefs[Keys.WINDOW_SIZE] ?: 10,
-                reducedDurationMinutes = prefs[Keys.REDUCED_MINUTES] ?: 10,
-                limitedCooldownMinutes = prefs[Keys.LIMITED_COOLDOWN_MINUTES] ?: 30,
-                similarityThreshold = prefs[Keys.SIMILARITY_THRESHOLD] ?: 0.72f,
-                filterTextAndImages = prefs[Keys.FILTER_TEXT_IMAGES] ?: true,
-                filterContentPatterns = prefs[Keys.FILTER_PATTERNS] ?: true,
-                floatingHintsEnabled = prefs[Keys.FLOATING_HINTS] ?: true,
-                lowPowerMode = prefs[Keys.LOW_POWER_MODE] ?: false,
-                preferredMode = prefs[Keys.PREFERRED_MODE]?.let { runCatching { OperatingMode.valueOf(it) }.getOrNull() }
-                    ?: OperatingMode.FILTERED_BROWSING,
-                themePreference = prefs[Keys.THEME_PREF]?.let { runCatching { ThemePreference.valueOf(it) }.getOrNull() }
-                    ?: ThemePreference.SYSTEM,
-                onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-                excludedTopicIds = prefs[Keys.EXCLUDED_TOPICS] ?: emptySet()
-            )
+            val current = buildFilteringConfig(prefs)
             val updated = transform(current)
             prefs[Keys.FILTERING_ENABLED] = updated.filteringEnabled
             prefs[Keys.PRESET] = updated.preset.name
@@ -191,6 +188,13 @@ class WavePreferencesRepository(private val context: Context) {
             prefs[Keys.THEME_PREF] = updated.themePreference.name
             prefs[Keys.ONBOARDING_COMPLETED] = updated.onboardingCompleted
             prefs[Keys.EXCLUDED_TOPICS] = updated.excludedTopicIds
+            prefs[Keys.BLOCKED_TOPICS] = updated.blockedTopicIds
+            prefs[Keys.BLOCKED_KEYWORDS] = updated.blockedKeywords
+            prefs[Keys.PREFERRED_TOPICS] = updated.preferredTopicIds
+            prefs[Keys.PREFERRED_KEYWORDS] = updated.preferredKeywords
+            prefs[Keys.FOCUS_ONLY_ON_INTERESTS] = updated.focusOnlyOnInterests
+            prefs[Keys.TOPIC_AFFINITY_JSON] = encodeAffinityJson(updated.topicAffinityScores)
+            prefs[Keys.HAS_COMPLETED_INTEREST_SETUP] = updated.hasCompletedInterestSetup
         }
     }
 
@@ -206,6 +210,7 @@ class WavePreferencesRepository(private val context: Context) {
             prefs[Keys.LIFETIME_ANALYZED] = 0
             prefs[Keys.LIFETIME_COLLAPSED] = 0
             prefs[Keys.EXCLUDED_TOPICS] = emptySet()
+            prefs.remove(Keys.TOPIC_AFFINITY_JSON)
             prefs.remove(Keys.SAVED_BOOKMARKS_JSON)
             prefs.remove(Keys.CUSTOM_CATEGORIES_JSON)
         }
@@ -213,6 +218,33 @@ class WavePreferencesRepository(private val context: Context) {
 
     suspend fun clearAllLocalData() {
         context.waveDataStore.edit { it.clear() }
+    }
+
+    private fun parseAffinityJson(raw: String?): Map<String, Float> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = LinkedHashMap<String, Float>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = obj.optDouble(key, Double.NaN)
+                if (!value.isNaN() && !value.isInfinite()) {
+                    result[key] = value.toFloat().coerceIn(-1f, 2f)
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeAffinityJson(scores: Map<String, Float>): String {
+        val obj = JSONObject()
+        scores.forEach { (key, value) ->
+            if (value.isFinite()) {
+                obj.put(key, value.coerceIn(-1f, 2f).toDouble())
+            }
+        }
+        return obj.toString()
     }
 
     private fun parseCustomCategoriesJson(raw: String?): List<CustomInterestCategory> {

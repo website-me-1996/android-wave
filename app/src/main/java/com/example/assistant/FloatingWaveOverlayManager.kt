@@ -35,16 +35,45 @@ class FloatingWaveOverlayManager(
     private var rootView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var currentExpanded = false
+    private var currentPaused = false
+    private var expandedTitleView: TextView? = null
+    private var expandedSubtitleView: TextView? = null
+    private var pillBackground: GradientDrawable? = null
+    private var currentTopicId: String? = null
+    private var lastRenderedTitle: String? = null
+    private var lastRenderedCount: Int = -1
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
 
     fun showOrUpdate(state: FloatingAssistantState) {
         if (!canDrawOverlays()) return
+        val shouldExpand = state.isAlertExpanded && !state.detectedTopicTitle.isNullOrBlank()
         if (rootView == null) {
-            attachView(state)
-        } else if (currentExpanded != state.isAlertExpanded || state.isAlertExpanded) {
+            attachView(state, shouldExpand)
+        } else if (currentExpanded != shouldExpand) {
             remove()
-            attachView(state)
+            attachView(state, shouldExpand)
+        } else if (shouldExpand) {
+            if (lastRenderedTitle != state.detectedTopicTitle ||
+                lastRenderedCount != state.detectedSimilarCount ||
+                currentTopicId != state.detectedTopicId
+            ) {
+                expandedTitleView?.text = formatExpandedTitle(state.detectedTopicTitle)
+                expandedSubtitleView?.text = formatExpandedSubtitle(state.detectedSimilarCount)
+                currentTopicId = state.detectedTopicId
+                lastRenderedTitle = state.detectedTopicTitle
+                lastRenderedCount = state.detectedSimilarCount
+            }
+        } else {
+            currentTopicId = state.detectedTopicId
+            lastRenderedTitle = state.detectedTopicTitle
+            lastRenderedCount = state.detectedSimilarCount
+            if (currentPaused != state.isPausedTemporarily) {
+                pillBackground?.setColor(
+                    if (state.isPausedTemporarily) Color.parseColor("#904D00") else Color.parseColor("#005439")
+                )
+                currentPaused = state.isPausedTemporarily
+            }
         }
     }
 
@@ -56,9 +85,17 @@ class FloatingWaveOverlayManager(
             }
         }
         rootView = null
+        expandedTitleView = null
+        expandedSubtitleView = null
+        pillBackground = null
+        currentTopicId = null
+        lastRenderedTitle = null
+        lastRenderedCount = -1
+        currentExpanded = false
+        currentPaused = false
     }
 
-    private fun attachView(state: FloatingAssistantState) {
+    private fun attachView(state: FloatingAssistantState, shouldExpand: Boolean) {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -78,9 +115,13 @@ class FloatingWaveOverlayManager(
             y = dp(140)
         }
         layoutParams = params
-        currentExpanded = state.isAlertExpanded
+        currentExpanded = shouldExpand
+        currentPaused = state.isPausedTemporarily
+        currentTopicId = state.detectedTopicId
+        lastRenderedTitle = state.detectedTopicTitle
+        lastRenderedCount = state.detectedSimilarCount
 
-        val view = if (state.isAlertExpanded && !state.detectedTopicTitle.isNullOrBlank()) {
+        val view = if (shouldExpand) {
             buildExpandedCard(state)
         } else {
             buildCompactPill(state)
@@ -92,8 +133,21 @@ class FloatingWaveOverlayManager(
             rootView = view
         } catch (_: Throwable) {
             rootView = null
+            expandedTitleView = null
+            expandedSubtitleView = null
+            pillBackground = null
         }
     }
+
+    private fun formatExpandedTitle(topicTitle: String?): String =
+        "موجة متكررة: ${topicTitle.orEmpty()}"
+
+    private fun formatExpandedSubtitle(similarCount: Int): String =
+        if (similarCount > 0) {
+            "رُصد $similarCount منشورات متشابهة محليًا — إشارة توضيحية فقط دون تعديل التطبيق"
+        } else {
+            "رُصد تكرار محليًا — إشارة توضيحية فقط دون تعديل التطبيق"
+        }
 
     private fun buildCompactPill(state: FloatingAssistantState): View {
         val pill = LinearLayout(context).apply {
@@ -105,6 +159,7 @@ class FloatingWaveOverlayManager(
                 setColor(if (state.isPausedTemporarily) Color.parseColor("#904D00") else Color.parseColor("#005439"))
                 setStroke(dp(2), Color.parseColor("#DBE5DD"))
             }
+            pillBackground = bg
             background = bg
             elevation = dp(6).toFloat()
             minimumWidth = dp(48)
@@ -121,7 +176,7 @@ class FloatingWaveOverlayManager(
         }
         pill.addView(label)
         pill.setOnClickListener {
-            if (!state.detectedTopicTitle.isNullOrBlank()) {
+            if (!lastRenderedTitle.isNullOrBlank()) {
                 AssistantSessionBus.toggleAlertExpanded()
             } else {
                 openAppToAssistant()
@@ -145,20 +200,22 @@ class FloatingWaveOverlayManager(
         }
 
         val title = TextView(context).apply {
-            text = "موجة متكررة: ${state.detectedTopicTitle}"
+            text = formatExpandedTitle(state.detectedTopicTitle)
             setTextColor(Color.parseColor("#191C1A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             maxWidth = dp(248)
         }
+        expandedTitleView = title
         card.addView(title)
 
         val subtitle = TextView(context).apply {
-            text = "رُصد تكرار محليًا — إشارة توضيحية فقط دون تعديل التطبيق"
+            text = formatExpandedSubtitle(state.detectedSimilarCount)
             setTextColor(Color.parseColor("#3F4943"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(4), 0, dp(10))
             maxWidth = dp(248)
         }
+        expandedSubtitleView = subtitle
         card.addView(subtitle)
 
         val actionsRow = LinearLayout(context).apply {
@@ -167,8 +224,9 @@ class FloatingWaveOverlayManager(
         }
 
         actionsRow.addView(makeActionChip("تفاصيل", primary = true) {
+            val topicId = currentTopicId
             AssistantSessionBus.dismissAlert()
-            openAppToWaveDetails(state.detectedTopicId)
+            openAppToWaveDetails(topicId)
         })
         actionsRow.addView(makeActionChip("تجاهل", primary = false) {
             AssistantSessionBus.dismissAlert()

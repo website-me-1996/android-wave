@@ -2,6 +2,7 @@ package com.example
 
 import com.example.domain.model.E5InputPrefix
 import com.example.domain.model.FeedPost
+import com.example.domain.model.FeedPriorityBucket
 import com.example.domain.model.FilterAction
 import com.example.domain.model.FilteringConfig
 import com.example.domain.model.FilteringPhase
@@ -425,6 +426,167 @@ class WaveEngineUnitTest {
         assertEquals(11, decisions.size)
         // 1 duplicatePost + 6 distinctPosts = 7 unique analyzed posts
         assertEquals(7, engine.statsFlow.value.analyzedPosts)
+    }
+
+    @Test
+    fun `per-post topic blocking hides ONLY politics post from same author and keeps sports visible`() {
+        val engine = WaveFilteringEngine(LocalSemanticFallbackEmbedder())
+        val config = FilteringConfig(
+            blockedTopicIds = setOf("POLITICS")
+        )
+
+        val ahmedPolitics = FeedPost(
+            id = "ahmed_pol_1",
+            author = "أحمد",
+            sourceLabel = "فيسبوك",
+            timestampLabel = "الآن",
+            text = "قرارات جديدة في البرلمان والحكومة حول الانتخابات المقبلة"
+        )
+        val ahmedSports = FeedPost(
+            id = "ahmed_spr_1",
+            author = "أحمد",
+            sourceLabel = "فيسبوك",
+            timestampLabel = "الآن",
+            text = "فوز رائع للاهلي اليوم بهدف قاتل في الدقيقة الأخيرة من المباراة"
+        )
+
+        val polDecision = engine.evaluate(ahmedPolitics, config)
+        val sprDecision = engine.evaluate(ahmedSports, config)
+
+        assertEquals(FilterAction.COLLAPSE, polDecision.action)
+        assertEquals(FeedPriorityBucket.BLOCKED_TOPIC, polDecision.priorityBucket)
+        assertEquals("POLITICS", polDecision.matchedCatalogTopicId)
+        assertEquals(
+            "أُخفي منشور (سياسة) — باقي منشورات الكاتب ما زالت ظاهرة",
+            polDecision.reason
+        )
+
+        // Same author "أحمد" posting Sports MUST remain visible!
+        assertEquals(FilterAction.ALLOW, sprDecision.action)
+        assertNotEquals(FeedPriorityBucket.BLOCKED_TOPIC, sprDecision.priorityBucket)
+        assertEquals("SPORTS", sprDecision.matchedCatalogTopicId)
+    }
+
+    @Test
+    fun `preferred topics and learned topicAffinityScores boost priority bucket and score`() {
+        val engine = WaveFilteringEngine(LocalSemanticFallbackEmbedder())
+        val config = FilteringConfig(
+            preferredTopicIds = setOf("TECH_CODING"),
+            topicAffinityScores = mapOf("LITERATURE_CULTURE" to 0.6f)
+        )
+
+        val techPost = makePost(
+            "boost_tech",
+            "شرح بناء تطبيق أندرويد حديث بلغة kotlin وهندسة البرمجيات"
+        )
+        val litPost = makePost(
+            "boost_lit",
+            "مراجعة رواية أدبية رائعة وملاحظات عن القراءة في معرض الكتاب"
+        )
+        val neutralPost = makePost(
+            "neutral_post",
+            "الجو لطيف اليوم مع فنجان قهوة دافئ في الصباح الباكر"
+        )
+
+        val techDecision = engine.evaluate(techPost, config)
+        val litDecision = engine.evaluate(litPost, config)
+        val neutralDecision = engine.evaluate(neutralPost, config)
+
+        assertEquals(FilterAction.ALLOW, techDecision.action)
+        assertEquals(FeedPriorityBucket.BOOSTED_INTEREST, techDecision.priorityBucket)
+        assertTrue(techDecision.priorityScore > 0f)
+
+        assertEquals(FilterAction.ALLOW, litDecision.action)
+        assertEquals(FeedPriorityBucket.BOOSTED_INTEREST, litDecision.priorityBucket)
+        assertTrue(litDecision.priorityScore > 0f)
+
+        assertEquals(FilterAction.ALLOW, neutralDecision.action)
+        assertEquals(FeedPriorityBucket.NORMAL, neutralDecision.priorityBucket)
+    }
+
+    @Test
+    fun `focusOnlyOnInterests filters non-preferred topics while keeping preferred visible`() {
+        val engine = WaveFilteringEngine(LocalSemanticFallbackEmbedder())
+        val config = FilteringConfig(
+            preferredTopicIds = setOf("SPORTS"),
+            focusOnlyOnInterests = true
+        )
+
+        val sportsPost = makePost(
+            "focus_sports",
+            "مباراة قمة في الدوري اليوم وتشكيل المنتخب الوطني"
+        )
+        val comedyPost = makePost(
+            "focus_comedy",
+            "نكتة وموقف مضحك وكوميك ساخر عن يوم الأحد في الشغل"
+        )
+        val adsPost = makePost(
+            "focus_ads",
+            "إعلان عرض خاص وخصم 50 بالمئة وشحن مجاني اطلب الآن"
+        )
+
+        val sportsDec = engine.evaluate(sportsPost, config)
+        val comedyDec = engine.evaluate(comedyPost, config)
+        val adsDec = engine.evaluate(adsPost, config)
+
+        assertEquals(FilterAction.ALLOW, sportsDec.action)
+        assertEquals(FeedPriorityBucket.BOOSTED_INTEREST, sportsDec.priorityBucket)
+
+        assertEquals(FilterAction.COLLAPSE, comedyDec.action)
+        assertTrue(comedyDec.reason.contains("اهتماماتي فقط"))
+
+        assertEquals(FilterAction.COLLAPSE, adsDec.action)
+        assertTrue(adsDec.reason.contains("اهتماماتي فقط"))
+    }
+
+    @Test
+    fun `custom blocked and preferred keywords work per post even without catalog topic match`() {
+        val engine = WaveFilteringEngine(LocalSemanticFallbackEmbedder())
+        val config = FilteringConfig(
+            blockedKeywords = setOf("سبويلر"),
+            preferredKeywords = setOf("قهوة مختصة")
+        )
+
+        val blockedKwPost = makePost(
+            "kw_block_1",
+            "تنبيه مهم جدًا سبويلر لنهاية الحلقة الأخيرة من المسلسل"
+        )
+        val boostedKwPost = makePost(
+            "kw_boost_1",
+            "تجربة تحضير قهوة مختصة بدرجة حرارة متوازنة في البيت"
+        )
+
+        val blockedDec = engine.evaluate(blockedKwPost, config)
+        val boostedDec = engine.evaluate(boostedKwPost, config)
+
+        assertEquals(FilterAction.COLLAPSE, blockedDec.action)
+        assertEquals(FeedPriorityBucket.BLOCKED_TOPIC, blockedDec.priorityBucket)
+        assertTrue(blockedDec.reason.contains("سبويلر"))
+
+        assertEquals(FilterAction.ALLOW, boostedDec.action)
+        assertEquals(FeedPriorityBucket.BOOSTED_INTEREST, boostedDec.priorityBucket)
+        assertTrue(boostedDec.priorityScore > 0f)
+    }
+
+    @Test
+    fun `changing preferences re-evaluates cached post id without double counting unique posts`() {
+        val engine = WaveFilteringEngine(LocalSemanticFallbackEmbedder())
+        val post = FeedPost(
+            id = "reeval_1",
+            author = "أحمد",
+            sourceLabel = "فيسبوك",
+            timestampLabel = "الآن",
+            text = "قرارات جديدة من الحكومة والبرلمان حول الانتخابات"
+        )
+
+        val d1 = engine.evaluate(post, FilteringConfig())
+        assertEquals(FilterAction.ALLOW, d1.action)
+        assertEquals(1, engine.statsFlow.value.analyzedPosts)
+
+        val d2 = engine.evaluate(post, FilteringConfig(blockedTopicIds = setOf("POLITICS")))
+        assertEquals(FilterAction.COLLAPSE, d2.action)
+        assertEquals(FeedPriorityBucket.BLOCKED_TOPIC, d2.priorityBucket)
+        assertEquals(1, engine.statsFlow.value.analyzedPosts)
     }
 }
 

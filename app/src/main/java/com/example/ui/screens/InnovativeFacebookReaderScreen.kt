@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -84,6 +86,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -98,19 +101,25 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.domain.model.ExtractedComment
 import com.example.domain.model.ExtractedFacebookItem
 import com.example.domain.model.FacebookItemKind
+import com.example.domain.model.FeedPriorityBucket
 import com.example.domain.model.FilterAction
 import com.example.domain.model.FilteringPhase
 import com.example.domain.model.PostFilterDecision
 import com.example.domain.model.ReaderContentChannel
+import com.example.domain.model.RepetitionClassification
 import com.example.domain.model.SavedReaderBookmark
 import com.example.domain.model.TopicWave
 import com.example.ui.PauseLockPolicy
@@ -134,6 +143,12 @@ sealed class ReaderFeedEntry {
         val item: ExtractedFacebookItem
     ) : ReaderFeedEntry()
 
+    data class FoldedPost(
+        override val key: String,
+        val item: ExtractedFacebookItem,
+        val reason: String
+    ) : ReaderFeedEntry()
+
     data class GroupDigest(
         override val key: String,
         val groupName: String,
@@ -155,7 +170,8 @@ object ReaderFeedOrganizer {
         items: List<ExtractedFacebookItem>,
         channel: ReaderContentChannel,
         filteringEnabled: Boolean,
-        revealedTopicIds: Set<String>
+        revealedTopicIds: Set<String>,
+        revealedPostIds: Set<String> = emptySet()
     ): List<ReaderFeedEntry> {
         if (channel == ReaderContentChannel.SAVED) return emptyList()
 
@@ -170,18 +186,50 @@ object ReaderFeedOrganizer {
             }
         }
 
+        // Prioritize BOOSTED_INTEREST posts smoothly toward the top while keeping relative order.
+        val prioritized = channelFiltered.sortedByDescending { item ->
+            val bucket = item.decision?.priorityBucket ?: FeedPriorityBucket.NORMAL
+            when {
+                !filteringEnabled -> 0f
+                bucket == FeedPriorityBucket.BOOSTED_INTEREST -> 100f + (item.decision?.priorityScore ?: 0f)
+                bucket == FeedPriorityBucket.BLOCKED_TOPIC -> -100f
+                else -> item.decision?.priorityScore ?: 0f
+            }
+        }
+
         val entries = mutableListOf<ReaderFeedEntry>()
         val emittedGroups = mutableSetOf<String>()
 
-        for (item in channelFiltered) {
-            val isCollapsed = filteringEnabled &&
-                item.decision?.action == FilterAction.COLLAPSE &&
-                item.decision.topicId !in revealedTopicIds
+        for (item in prioritized) {
+            val decision = item.decision
+            val isExplicitlyRevealed = item.id in revealedPostIds ||
+                (decision?.topicId != null && decision.topicId in revealedTopicIds)
+            val isBlockedOrFocusFold = filteringEnabled &&
+                decision?.action == FilterAction.COLLAPSE &&
+                !isExplicitlyRevealed &&
+                (decision.priorityBucket == FeedPriorityBucket.BLOCKED_TOPIC ||
+                    decision.reason.contains("اهتماماتي فقط"))
+            val isWaveCollapsed = filteringEnabled &&
+                decision?.action == FilterAction.COLLAPSE &&
+                !isBlockedOrFocusFold &&
+                decision.topicId !in revealedTopicIds &&
+                item.id !in revealedPostIds
+
+            if (isBlockedOrFocusFold) {
+                entries.add(
+                    ReaderFeedEntry.FoldedPost(
+                        key = "folded_${item.id}",
+                        item = item,
+                        reason = decision.reason.ifBlank { "أُخفي هذا المنشور مؤقتًا" }
+                    )
+                )
+                continue
+            }
 
             if (item.kind == FacebookItemKind.GROUP) {
                 val gName = item.groupName?.ifBlank { item.author } ?: item.author
                 if (gName in emittedGroups) continue
-                val sameGroupAll = channelFiltered.filter {
+                val sameGroupAll = prioritized.filter {
                     it.kind == FacebookItemKind.GROUP &&
                         (it.groupName?.ifBlank { it.author } ?: it.author) == gName
                 }
@@ -190,12 +238,14 @@ object ReaderFeedOrganizer {
                     val collapsedInGroup = sameGroupAll.count {
                         filteringEnabled &&
                             it.decision?.action == FilterAction.COLLAPSE &&
-                            it.decision.topicId !in revealedTopicIds
+                            it.decision.topicId !in revealedTopicIds &&
+                            it.id !in revealedPostIds
                     }
                     val visibleInGroup = sameGroupAll.filterNot {
                         filteringEnabled &&
                             it.decision?.action == FilterAction.COLLAPSE &&
-                            it.decision.topicId !in revealedTopicIds
+                            it.decision.topicId !in revealedTopicIds &&
+                            it.id !in revealedPostIds
                     }.ifEmpty { listOf(sameGroupAll.first()) }
 
                     val highlights = visibleInGroup
@@ -222,7 +272,7 @@ object ReaderFeedOrganizer {
                 }
             }
 
-            if (!isCollapsed) {
+            if (!isWaveCollapsed) {
                 entries.add(
                     ReaderFeedEntry.SingleItem(
                         key = "reader_${item.id}",
@@ -260,18 +310,27 @@ fun InnovativeFacebookReaderScreen(
     onClearReaderSessionItems: () -> Unit,
     onLikeReaderItem: (String, Boolean) -> Unit,
     onSetReaderFeedback: (String?) -> Unit,
-    onOpenMarketPulse: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenWaves: () -> Unit,
+    onPreferTopicMore: (String?, String) -> Unit = { _, _ -> },
+    onMuteTopicOnly: (String?, String) -> Unit = { _, _ -> },
+    onRevealFoldedPost: (String) -> Unit = {},
+    onToggleFocusOnly: (Boolean) -> Unit = {},
+    onRecordEngagement: (ExtractedFacebookItem, Float) -> Unit = { _, _ -> },
     onRetryEngineInit: () -> Unit = {},
     onOpenLocalAiPrivacy: () -> Unit = {},
+    onAddCommentOrReply: (postId: String, parentCommentId: String?, text: String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
-    var showInteractiveBrowser by rememberSaveable { mutableStateOf(false) }
+    var showInteractiveBrowser by rememberSaveable { mutableStateOf(true) }
     var showAddressBar by rememberSaveable { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showLogoutConfirmDialog by rememberSaveable { mutableStateOf(false) }
-    var commentTargetItem by remember { mutableStateOf<ExtractedFacebookItem?>(null) }
+    var commentTargetPostId by remember { mutableStateOf<String?>(null) }
+    // Keeps locally submitted comments & replies strictly bound to their postId/commentId
+    // even when host screen doesn't pass onAddCommentOrReply.
+    var localCommentsByPostId by remember { mutableStateOf<Map<String, List<ExtractedComment>>>(emptyMap()) }
+    var localRepliesByCommentKey by remember { mutableStateOf<Map<String, List<ExtractedComment>>>(emptyMap()) }
 
     val webState = rememberWaveWebViewState(initialUrl = WaveWebUrls.FACEBOOK_HOME)
     var urlInput by rememberSaveable { mutableStateOf(WaveWebUrls.FACEBOOK_HOME) }
@@ -286,8 +345,8 @@ fun InnovativeFacebookReaderScreen(
         urlInput = webState.currentUrl
     }
 
-    BackHandler(enabled = showInteractiveBrowser && !webState.canGoBack && webState.popupWebView == null) {
-        showInteractiveBrowser = false
+    BackHandler(enabled = !showInteractiveBrowser) {
+        showInteractiveBrowser = true
     }
 
     val openUrlInInteractiveBrowser: (String) -> Unit = { url ->
@@ -295,21 +354,44 @@ fun InnovativeFacebookReaderScreen(
         showInteractiveBrowser = true
     }
 
+    // In-place Like sync inside optional secondary Reader view: never show fake local-only Like toasts.
     val handleLikeItem: (ExtractedFacebookItem) -> Unit = { item ->
         val nextLiked = !item.isLiked
         onLikeReaderItem(item.id, nextLiked)
-        webState.triggerLikeOnPost(item.id) { succeeded ->
+        webState.triggerLikeOnPost(item.id, item.permalinkUrl) { succeeded ->
             if (succeeded) {
                 onSetReaderFeedback(if (nextLiked) "تم تسجيل الإعجاب بالمنشور" else "تم إلغاء الإعجاب")
             } else {
-                onSetReaderFeedback("جاري فتح المنشور لتأكيد الإعجاب")
                 openUrlInInteractiveBrowser(item.permalinkUrl)
             }
         }
     }
 
     val handleOpenCommentComposer: (ExtractedFacebookItem) -> Unit = { item ->
-        commentTargetItem = item
+        commentTargetPostId = item.id
+    }
+
+    val mergeCommentsForPost: (ExtractedFacebookItem) -> List<ExtractedComment> = { item ->
+        val seen = mutableSetOf<String>()
+        val combined = mutableListOf<ExtractedComment>()
+        val baseComments = item.comments + localCommentsByPostId[item.id].orEmpty()
+        for (c in baseComments) {
+            if (!seen.add(c.id)) continue
+            val extraReplies = localRepliesByCommentKey["${item.id}::${c.id}"].orEmpty()
+            val seenReplies = mutableSetOf<String>()
+            val mergedReplies = (c.replies + extraReplies).filter { seenReplies.add(it.id) }
+            combined.add(c.copy(replies = mergedReplies))
+        }
+        combined
+    }
+
+    val extraCommentsCountForPost: (ExtractedFacebookItem) -> Int = { item ->
+        val existingIds = item.comments.map { it.id }.toSet()
+        val extraTop = localCommentsByPostId[item.id].orEmpty().count { it.id !in existingIds }
+        val extraReplies = localRepliesByCommentKey.entries
+            .filter { it.key.startsWith("${item.id}::") }
+            .sumOf { it.value.size }
+        extraTop + extraReplies
     }
 
     val bookmarkedIds = remember(uiState.savedBookmarks) {
@@ -336,13 +418,15 @@ fun InnovativeFacebookReaderScreen(
         uiState.extractedReaderItems,
         uiState.selectedReaderChannel,
         uiState.config.filteringEnabled,
-        uiState.revealedTopicIds
+        uiState.revealedTopicIds,
+        uiState.revealedPostIds
     ) {
         ReaderFeedOrganizer.organize(
             items = uiState.extractedReaderItems,
             channel = uiState.selectedReaderChannel,
             filteringEnabled = uiState.config.filteringEnabled,
-            revealedTopicIds = uiState.revealedTopicIds
+            revealedTopicIds = uiState.revealedTopicIds,
+            revealedPostIds = uiState.revealedPostIds
         )
     }
 
@@ -351,7 +435,7 @@ fun InnovativeFacebookReaderScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Layer 1: Always-mounted Live Interactive Browser (kept alive for instant switching & real DOM extraction)
+        // Layer 1: Primary Live Filtered WaveWebView (100% real Facebook UI, Likes, Comments, Replies & Media)
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -360,13 +444,24 @@ fun InnovativeFacebookReaderScreen(
             SlimInteractiveBrowserTopBar(
                 currentUrl = webState.currentUrl,
                 isFilteringEnabled = uiState.config.filteringEnabled,
+                isFocusOnlyEnabled = uiState.config.focusOnlyOnInterests,
                 isPauseUnlocked = uiState.isPauseUnlocked,
                 pauseLockRemainingMs = uiState.pauseLockRemainingMs,
                 isReadabilityEnabled = webState.isReadabilityModeEnabled,
                 showOverflowMenu = showOverflowMenu,
-                onBackToReader = { showInteractiveBrowser = false },
+                onOpenSecondaryReader = {
+                    showOverflowMenu = false
+                    showInteractiveBrowser = false
+                },
                 onToggleFiltering = { onToggleFiltering(!uiState.config.filteringEnabled) },
-                onToggleReadability = { webState.toggleReadabilityMode() },
+                onToggleFocusOnly = {
+                    showOverflowMenu = false
+                    onToggleFocusOnly(!uiState.config.focusOnlyOnInterests)
+                },
+                onToggleReadability = {
+                    showOverflowMenu = false
+                    webState.toggleReadabilityMode()
+                },
                 onOpenOverflow = { showOverflowMenu = true },
                 onDismissOverflow = { showOverflowMenu = false },
                 onHome = {
@@ -452,7 +547,30 @@ fun InnovativeFacebookReaderScreen(
                     filteringEnabled = uiState.config.filteringEnabled,
                     onEvaluatePost = onEvaluateWebPost,
                     onAllowTopicTemporarily = onAllowWebTopicTemporarily,
-                    onExtractedFeedItem = onExtractedWebFeedItem
+                    onExtractedFeedItem = onExtractedWebFeedItem,
+                    onPassiveEngagement = { topicId, postText, delta ->
+                        val resolvedId = topicId?.takeIf { it.isNotBlank() } ?: return@WaveWebFilterHooks
+                        val passiveItem = ExtractedFacebookItem(
+                            id = "passive_${resolvedId}",
+                            author = "",
+                            timestampLabel = "",
+                            text = postText,
+                            permalinkUrl = webState.currentUrl,
+                            decision = PostFilterDecision(
+                                postId = "passive_${resolvedId}",
+                                topicId = resolvedId,
+                                topicTitle = null,
+                                action = FilterAction.ALLOW,
+                                classification = RepetitionClassification.DISTINCT_TOPIC,
+                                similarityScore = 1f,
+                                noveltyScore = 1f,
+                                phase = FilteringPhase.NORMAL,
+                                reason = "",
+                                matchedCatalogTopicId = resolvedId
+                            )
+                        )
+                        onRecordEngagement(passiveItem, delta)
+                    }
                 ),
                 isDarkTheme = isDarkTheme
             )
@@ -471,7 +589,6 @@ fun InnovativeFacebookReaderScreen(
                     pauseLockRemainingMs = uiState.pauseLockRemainingMs,
                     selectedChannel = uiState.selectedReaderChannel,
                     savedCount = uiState.savedBookmarks.size,
-                    onOpenMarketPulse = onOpenMarketPulse,
                     onOpenSettings = onOpenSettings,
                     onSwitchToBrowser = { showInteractiveBrowser = true },
                     onToggleFiltering = { onToggleFiltering(!uiState.config.filteringEnabled) },
@@ -584,6 +701,42 @@ fun InnovativeFacebookReaderScreen(
                                             ) {
                                                 Text("إعداد النموذج", style = MaterialTheme.typography.labelMedium)
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Focus-only mode calm active strip
+                        if (uiState.config.focusOnlyOnInterests && uiState.selectedReaderChannel != ReaderContentChannel.SAVED) {
+                            item(key = "focus_mode_strip") {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("reader_focus_mode_strip")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "وضع «اهتماماتي فقط» مفعّل",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = { onToggleFocusOnly(false) },
+                                            modifier = Modifier.testTag("reader_disable_focus_mode")
+                                        ) {
+                                            Text("إيقاف", style = MaterialTheme.typography.labelMedium)
                                         }
                                     }
                                 }
@@ -707,6 +860,13 @@ fun InnovativeFacebookReaderScreen(
                                 key = { it.key }
                             ) { entry ->
                                 when (entry) {
+                                    is ReaderFeedEntry.FoldedPost -> {
+                                        FoldedTopicPostCard(
+                                            reason = entry.reason,
+                                            author = entry.item.author,
+                                            onReveal = { onRevealFoldedPost(entry.item.id) }
+                                        )
+                                    }
                                     is ReaderFeedEntry.GroupDigest -> {
                                         StitchGroupDigestCard(
                                             digest = entry,
@@ -718,31 +878,59 @@ fun InnovativeFacebookReaderScreen(
                                     is ReaderFeedEntry.SingleItem -> {
                                         val item = entry.item
                                         val isSaved = item.id in bookmarkedIds
+                                        val preferAction = {
+                                            onPreferTopicMore(item.decision?.matchedCatalogTopicId, item.text)
+                                        }
+                                        val muteAction = {
+                                            onMuteTopicOnly(item.decision?.matchedCatalogTopicId, item.text)
+                                        }
+                                        val bookmarkAction = {
+                                            onToggleBookmark(item)
+                                            if (!isSaved) onRecordEngagement(item, 0.25f)
+                                        }
+                                        val openAction = {
+                                            onRecordEngagement(item, 0.15f)
+                                            openUrlInInteractiveBrowser(item.permalinkUrl)
+                                        }
+                                        val likeAction = {
+                                            if (!item.isLiked) onRecordEngagement(item, 0.15f)
+                                            handleLikeItem(item)
+                                        }
+                                        val addedCommentsCount = extraCommentsCountForPost(item)
                                         when (item.kind) {
                                             FacebookItemKind.VIDEO -> StitchVideoCard(
                                                 item = item,
                                                 isBookmarked = isSaved,
-                                                onToggleBookmark = { onToggleBookmark(item) },
-                                                onLike = { handleLikeItem(item) },
+                                                addedCommentsCount = addedCommentsCount,
+                                                onToggleBookmark = bookmarkAction,
+                                                onLike = likeAction,
                                                 onComment = { handleOpenCommentComposer(item) },
-                                                onWatchInFacebook = { openUrlInInteractiveBrowser(item.permalinkUrl) }
+                                                onWatchInFacebook = openAction,
+                                                onPreferMore = preferAction,
+                                                onMuteTopicOnly = muteAction
                                             )
                                             FacebookItemKind.PAGE -> StitchPageHighlightCard(
                                                 item = item,
                                                 isBookmarked = isSaved,
-                                                onToggleBookmark = { onToggleBookmark(item) },
-                                                onLike = { handleLikeItem(item) },
+                                                addedCommentsCount = addedCommentsCount,
+                                                onToggleBookmark = bookmarkAction,
+                                                onLike = likeAction,
                                                 onComment = { handleOpenCommentComposer(item) },
-                                                onOpenInFacebook = { openUrlInInteractiveBrowser(item.permalinkUrl) }
+                                                onOpenInFacebook = openAction,
+                                                onPreferMore = preferAction,
+                                                onMuteTopicOnly = muteAction
                                             )
                                             FacebookItemKind.POST,
                                             FacebookItemKind.GROUP -> StitchPostCard(
                                                 item = item,
                                                 isBookmarked = isSaved,
-                                                onToggleBookmark = { onToggleBookmark(item) },
-                                                onLike = { handleLikeItem(item) },
+                                                addedCommentsCount = addedCommentsCount,
+                                                onToggleBookmark = bookmarkAction,
+                                                onLike = likeAction,
                                                 onComment = { handleOpenCommentComposer(item) },
-                                                onOpenInFacebook = { openUrlInInteractiveBrowser(item.permalinkUrl) }
+                                                onOpenInFacebook = openAction,
+                                                onPreferMore = preferAction,
+                                                onMuteTopicOnly = muteAction
                                             )
                                         }
                                     }
@@ -829,6 +1017,8 @@ fun InnovativeFacebookReaderScreen(
                     onClick = {
                         showLogoutConfirmDialog = false
                         onClearReaderSessionItems()
+                        localCommentsByPostId = emptyMap()
+                        localRepliesByCommentKey = emptyMap()
                         webState.clearSession()
                     },
                     modifier = Modifier.testTag("confirm_fb_logout_button")
@@ -844,24 +1034,52 @@ fun InnovativeFacebookReaderScreen(
         )
     }
 
-    commentTargetItem?.let { target ->
+    val activeCommentTarget = commentTargetPostId?.let { targetId ->
+        uiState.extractedReaderItems.firstOrNull { it.id == targetId }
+    }
+    if (activeCommentTarget != null) {
+        val mergedComments = mergeCommentsForPost(activeCommentTarget)
         ReaderCommentBottomSheet(
-            item = target,
-            onDismiss = { commentTargetItem = null },
-            onSubmitComment = { commentText ->
-                commentTargetItem = null
-                webState.triggerCommentOnPost(target.id, commentText) { submitted ->
-                    if (submitted) {
-                        onSetReaderFeedback("تم إرسال تعليقك على المنشور بنجاح")
+            item = activeCommentTarget,
+            comments = mergedComments,
+            onDismiss = { commentTargetPostId = null },
+            onSubmitCommentOrReply = { parentCommentId, commentText ->
+                val cleaned = commentText.trim()
+                if (cleaned.isNotEmpty()) {
+                    val newEntry = ExtractedComment(
+                        id = "local_cmt_${System.currentTimeMillis()}_${(0..999).random()}",
+                        author = "أنت",
+                        text = cleaned,
+                        timestampLabel = "الآن"
+                    )
+                    if (parentCommentId.isNullOrBlank()) {
+                        val existingList = localCommentsByPostId[activeCommentTarget.id].orEmpty()
+                        localCommentsByPostId = localCommentsByPostId + (activeCommentTarget.id to (existingList + newEntry))
                     } else {
-                        onSetReaderFeedback("تم فتح خانة التعليقات للمنشور لإتمام الإرسال")
-                        openUrlInInteractiveBrowser(target.permalinkUrl)
+                        val key = "${activeCommentTarget.id}::$parentCommentId"
+                        val existingReplies = localRepliesByCommentKey[key].orEmpty()
+                        localRepliesByCommentKey = localRepliesByCommentKey + (key to (existingReplies + newEntry))
+                    }
+                    onAddCommentOrReply(activeCommentTarget.id, parentCommentId, cleaned)
+                    webState.triggerCommentOnPost(
+                        postId = activeCommentTarget.id,
+                        commentText = cleaned,
+                        permalinkUrl = activeCommentTarget.permalinkUrl,
+                        parentCommentId = parentCommentId
+                    ) { submitted ->
+                        onSetReaderFeedback(
+                            if (submitted) {
+                                if (parentCommentId.isNullOrBlank()) "تم إرسال تعليقك على المنشور" else "تم إرسال ردك على التعليق"
+                            } else {
+                                "تم حفظ تعليقك محليًا — افتح المنشور إذا طلب فيسبوك التأكيد اليدوي"
+                            }
+                        )
                     }
                 }
             },
             onOpenPostComments = {
-                commentTargetItem = null
-                openUrlInInteractiveBrowser(target.permalinkUrl)
+                commentTargetPostId = null
+                openUrlInInteractiveBrowser(activeCommentTarget.permalinkUrl)
             }
         )
     }
@@ -874,7 +1092,6 @@ private fun ReaderFocusTopHeader(
     pauseLockRemainingMs: Long,
     selectedChannel: ReaderContentChannel,
     savedCount: Int,
-    onOpenMarketPulse: () -> Unit,
     onOpenSettings: () -> Unit,
     onSwitchToBrowser: () -> Unit,
     onToggleFiltering: () -> Unit,
@@ -916,25 +1133,6 @@ private fun ReaderFocusTopHeader(
                                 imageVector = Icons.Outlined.Settings,
                                 contentDescription = "الإعدادات",
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onOpenMarketPulse)
-                            .testTag("reader_market_pulse_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.TrendingUp,
-                                contentDescription = "نبض السوق والإحصائيات الذكية",
-                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
@@ -1095,12 +1293,14 @@ private fun ReaderFocusTopHeader(
 private fun SlimInteractiveBrowserTopBar(
     currentUrl: String,
     isFilteringEnabled: Boolean,
+    isFocusOnlyEnabled: Boolean,
     isPauseUnlocked: Boolean,
     pauseLockRemainingMs: Long,
     isReadabilityEnabled: Boolean,
     showOverflowMenu: Boolean,
-    onBackToReader: () -> Unit,
+    onOpenSecondaryReader: () -> Unit,
     onToggleFiltering: () -> Unit,
+    onToggleFocusOnly: () -> Unit,
     onToggleReadability: () -> Unit,
     onOpenOverflow: () -> Unit,
     onDismissOverflow: () -> Unit,
@@ -1113,14 +1313,6 @@ private fun SlimInteractiveBrowserTopBar(
     onOpenSettings: () -> Unit,
     onLogout: () -> Unit
 ) {
-    val hostDisplay = remember(currentUrl) {
-        try {
-            android.net.Uri.parse(currentUrl).host ?: "m.facebook.com"
-        } catch (_: Throwable) {
-            "m.facebook.com"
-        }
-    }
-
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp,
@@ -1132,73 +1324,66 @@ private fun SlimInteractiveBrowserTopBar(
                 .statusBarsPadding()
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            IconButton(
-                onClick = onBackToReader,
-                modifier = Modifier.testTag("browser_back_to_reader_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                    contentDescription = "العودة إلى القارئ المبتكر",
-                    tint = MaterialTheme.colorScheme.onSurface
-                )
-            }
-
-            // Compact Stitch URL + Wave Active Status Pill
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            // Wave brand + subtle filter status pill
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .weight(1f)
                     .clickable(onClick = onToggleAddressBar)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Icon(
+                    imageVector = Icons.Outlined.Waves,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "موجة",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isFilteringEnabled) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
                 ) {
                     Text(
-                        text = hostDisplay,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = when {
+                            !isFilteringEnabled -> "متوقفة"
+                            isFocusOnlyEnabled -> "اهتماماتي فقط"
+                            else -> "فلترة نشطة"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isFilteringEnabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = if (isFilteringEnabled) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceVariant
-                        }
-                    ) {
-                        Text(
-                            text = if (isFilteringEnabled) "موجة نشطة" else "متوقفة",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isFilteringEnabled) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
-                    }
                 }
             }
 
-            // Readability Mode Toggle Button (وضع القراءة الواضحة)
+            // Quick Interests / Focus-only toggle button
             IconButton(
-                onClick = onToggleReadability,
-                modifier = Modifier.testTag("browser_readability_toggle_button")
+                onClick = onToggleFocusOnly,
+                modifier = Modifier.testTag("browser_focus_toggle_button")
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = if (isReadabilityEnabled) {
+                    color = if (isFocusOnlyEnabled) {
                         MaterialTheme.colorScheme.primary
                     } else {
                         Color.Transparent
@@ -1207,13 +1392,13 @@ private fun SlimInteractiveBrowserTopBar(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Outlined.ChromeReaderMode,
-                            contentDescription = if (isReadabilityEnabled) {
-                                "إيقاف وضع القراءة الواضحة"
+                            imageVector = Icons.Outlined.AutoAwesome,
+                            contentDescription = if (isFocusOnlyEnabled) {
+                                "إيقاف وضع اهتماماتي فقط"
                             } else {
-                                "تفعيل وضع القراءة الواضحة"
+                                "تفعيل وضع اهتماماتي فقط"
                             },
-                            tint = if (isReadabilityEnabled) {
+                            tint = if (isFocusOnlyEnabled) {
                                 MaterialTheme.colorScheme.onPrimary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -1222,6 +1407,19 @@ private fun SlimInteractiveBrowserTopBar(
                         )
                     }
                 }
+            }
+
+            // Quick Settings & Restrictions button
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.testTag("browser_settings_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Settings,
+                    contentDescription = "الإعدادات والاهتمامات والقيود",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
             }
 
             // 30-Minute Locked Pause / Resume Filtering Icon
@@ -1249,7 +1447,7 @@ private fun SlimInteractiveBrowserTopBar(
                 )
             }
 
-            // Overflow Menu for secondary tools (keeps top bar ultra-slim and distraction-free)
+            // Overflow Menu for secondary tools (including optional Reader summary view)
             Box {
                 IconButton(
                     onClick = onOpenOverflow,
@@ -1265,6 +1463,21 @@ private fun SlimInteractiveBrowserTopBar(
                     expanded = showOverflowMenu,
                     onDismissRequest = onDismissOverflow
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("عرض القارئ الملخّص (ثانوي)") },
+                        leadingIcon = { Icon(Icons.Outlined.ChromeReaderMode, contentDescription = null) },
+                        onClick = onOpenSecondaryReader,
+                        modifier = Modifier.testTag("browser_back_to_reader_button")
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (isReadabilityEnabled) "إيقاف وضع القراءة الواضحة" else "تفعيل وضع القراءة الواضحة")
+                        },
+                        leadingIcon = { Icon(Icons.Outlined.Article, contentDescription = null) },
+                        onClick = onToggleReadability,
+                        modifier = Modifier.testTag("browser_readability_toggle_button")
+                    )
+                    HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("الرئيسية في فيسبوك") },
                         leadingIcon = { Icon(Icons.Outlined.Home, contentDescription = null) },
@@ -1498,10 +1711,13 @@ private fun FacebookSignInCard(
 private fun StitchVideoCard(
     item: ExtractedFacebookItem,
     isBookmarked: Boolean,
+    addedCommentsCount: Int = 0,
     onToggleBookmark: () -> Unit,
     onLike: () -> Unit,
     onComment: () -> Unit,
-    onWatchInFacebook: () -> Unit
+    onWatchInFacebook: () -> Unit,
+    onPreferMore: () -> Unit = {},
+    onMuteTopicOnly: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val cookieHeader = remember(item.imageUrl) {
@@ -1654,11 +1870,13 @@ private fun StitchVideoCard(
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         ReaderStatusChip(
+                            isSponsored = item.isSponsored,
                             isNewInfo = item.decision?.action == FilterAction.ALLOW_REPRESENTATIVE,
-                            semanticHint = item.marketCategoryLabel
+                            isBoostedInterest = item.decision?.priorityBucket == FeedPriorityBucket.BOOSTED_INTEREST,
+                            semanticHint = item.decision?.matchedCatalogTopicLabel ?: item.marketCategoryLabel
                         )
                         IconButton(
                             onClick = onToggleBookmark,
@@ -1671,35 +1889,31 @@ private fun StitchVideoCard(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
+                        ReaderCardOverflowMenu(
+                            onPreferMore = onPreferMore,
+                            onMuteTopicOnly = onMuteTopicOnly
+                        )
                     }
                 }
 
-                val lines = item.text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                Text(
-                    text = lines.firstOrNull() ?: item.text,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                ReaderExpandableBodyText(
+                    text = item.text,
+                    collapsedMaxLines = 5,
                     modifier = Modifier.clickable(onClick = onWatchInFacebook)
                 )
-                if (lines.size > 1) {
-                    Text(
-                        text = lines.drop(1).joinToString(" "),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+
+                ReaderStatsStrip(
+                    likesLabel = item.likesLabel,
+                    commentsLabel = combineCountLabel(item.commentsLabel, addedCommentsCount),
+                    sharesLabel = item.sharesLabel,
+                    onClickComments = onComment
+                )
 
                 ReaderLikeCommentBar(
                     isLiked = item.isLiked,
-                    likesLabel = item.likesLabel,
-                    commentsLabel = item.commentsLabel,
                     onLike = onLike,
-                    onComment = onComment
+                    onComment = onComment,
+                    onOpenInFacebook = onWatchInFacebook
                 )
             }
         }
@@ -1866,12 +2080,17 @@ private fun StitchGroupDigestCard(
                                         maxLines = 4,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    ReaderLikeCommentBar(
-                                        isLiked = discussion.isLiked,
+                                    ReaderStatsStrip(
                                         likesLabel = discussion.likesLabel,
                                         commentsLabel = discussion.commentsLabel,
+                                        sharesLabel = discussion.sharesLabel,
+                                        onClickComments = { onCommentItem(discussion) }
+                                    )
+                                    ReaderLikeCommentBar(
+                                        isLiked = discussion.isLiked,
                                         onLike = { onLikeItem(discussion) },
-                                        onComment = { onCommentItem(discussion) }
+                                        onComment = { onCommentItem(discussion) },
+                                        onOpenInFacebook = onOpenGroup
                                     )
                                 }
                             }
@@ -1931,10 +2150,13 @@ private fun StitchGroupDigestCard(
 private fun StitchPostCard(
     item: ExtractedFacebookItem,
     isBookmarked: Boolean,
+    addedCommentsCount: Int = 0,
     onToggleBookmark: () -> Unit,
     onLike: () -> Unit,
     onComment: () -> Unit,
-    onOpenInFacebook: () -> Unit
+    onOpenInFacebook: () -> Unit,
+    onPreferMore: () -> Unit = {},
+    onMuteTopicOnly: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val cookieHeader = remember(item.imageUrl) {
@@ -1951,17 +2173,18 @@ private fun StitchPostCard(
     }
 
     Card(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("reader_post_card_${item.id}")
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp)
         ) {
+            // Crisp Header: Avatar + Author + Real Timestamp + Sponsored/Interest Pill + Bookmark + Compact Overflow
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1978,7 +2201,7 @@ private fun StitchPostCard(
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.13f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -1988,7 +2211,7 @@ private fun StitchPostCard(
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = item.author,
                             style = MaterialTheme.typography.titleSmall,
@@ -1997,23 +2220,44 @@ private fun StitchPostCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = "${if (item.groupName != null) item.groupName else "بوست"} • ${item.timestampLabel}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = buildString {
+                                    if (!item.groupName.isNullOrBlank()) {
+                                        append(item.groupName)
+                                        append(" • ")
+                                    }
+                                    append(item.timestampLabel.ifBlank { "الآن" })
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (item.isSponsored) {
+                                ReaderStatusChip(isSponsored = true)
+                            }
+                        }
                     }
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
-                    ReaderStatusChip(
-                        isNewInfo = item.decision?.action == FilterAction.ALLOW_REPRESENTATIVE,
-                        semanticHint = item.marketIntentLabel ?: item.marketCategoryLabel
-                    )
+                    if (!item.isSponsored) {
+                        val showTopPill = item.decision?.priorityBucket == FeedPriorityBucket.BOOSTED_INTEREST ||
+                            item.decision?.action == FilterAction.ALLOW_REPRESENTATIVE
+                        if (showTopPill) {
+                            ReaderStatusChip(
+                                isNewInfo = item.decision?.action == FilterAction.ALLOW_REPRESENTATIVE,
+                                isBoostedInterest = item.decision?.priorityBucket == FeedPriorityBucket.BOOSTED_INTEREST,
+                                semanticHint = item.decision?.matchedCatalogTopicLabel
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onToggleBookmark,
                         modifier = Modifier.size(34.dp)
@@ -2025,14 +2269,20 @@ private fun StitchPostCard(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                    ReaderCardOverflowMenu(
+                        onPreferMore = onPreferMore,
+                        onMuteTopicOnly = onMuteTopicOnly
+                    )
                 }
             }
 
-            Text(
-                text = item.text,
-                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 27.sp),
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            // Clean Body Text with automatic LTR/RTL detection & 5-line clamp with local toggle
+            if (item.text.isNotBlank()) {
+                ReaderExpandableBodyText(
+                    text = item.text,
+                    collapsedMaxLines = 5
+                )
+            }
 
             if (item.ocrText.isNotBlank()) {
                 Surface(
@@ -2061,6 +2311,7 @@ private fun StitchPostCard(
                 }
             }
 
+            // Edge-to-edge rounded media preview (16dp radius)
             if (!item.imageUrl.isNullOrBlank()) {
                 val req = remember(item.imageUrl, cookieHeader) {
                     ImageRequest.Builder(context)
@@ -2078,19 +2329,25 @@ private fun StitchPostCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(225.dp)
+                        .height(230.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                         .clickable(onClick = onOpenInFacebook)
                 )
             }
 
+            ReaderStatsStrip(
+                likesLabel = item.likesLabel,
+                commentsLabel = combineCountLabel(item.commentsLabel, addedCommentsCount),
+                sharesLabel = item.sharesLabel,
+                onClickComments = onComment
+            )
+
             ReaderLikeCommentBar(
                 isLiked = item.isLiked,
-                likesLabel = item.likesLabel,
-                commentsLabel = item.commentsLabel,
                 onLike = onLike,
-                onComment = onComment
+                onComment = onComment,
+                onOpenInFacebook = onOpenInFacebook
             )
         }
     }
@@ -2100,21 +2357,38 @@ private fun StitchPostCard(
 private fun StitchPageHighlightCard(
     item: ExtractedFacebookItem,
     isBookmarked: Boolean,
+    addedCommentsCount: Int = 0,
     onToggleBookmark: () -> Unit,
     onLike: () -> Unit,
     onComment: () -> Unit,
-    onOpenInFacebook: () -> Unit
+    onOpenInFacebook: () -> Unit,
+    onPreferMore: () -> Unit = {},
+    onMuteTopicOnly: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val cookieHeader = remember(item.imageUrl) {
+        try {
+            CookieManager.getInstance().getCookie(item.imageUrl ?: WaveWebUrls.FACEBOOK_HOME)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+    val userAgent = remember {
+        WaveWebViewHelpers.deriveCleanMobileUserAgent(
+            try { WebSettings.getDefaultUserAgent(context) } catch (_: Throwable) { null }
+        )
+    }
+
     Card(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("reader_page_card_${item.id}")
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(11.dp)
         ) {
             Row(
@@ -2130,7 +2404,7 @@ private fun StitchPageHighlightCard(
                         .clickable(onClick = onOpenInFacebook)
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(40.dp)
                     ) {
@@ -2139,11 +2413,11 @@ private fun StitchPageHighlightCard(
                                 imageVector = Icons.Outlined.Article,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                         }
                     }
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = item.author,
                             style = MaterialTheme.typography.titleSmall,
@@ -2152,28 +2426,27 @@ private fun StitchPageHighlightCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = "صفحة • ${item.timestampLabel}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "صفحة • ${item.timestampLabel.ifBlank { "الآن" }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (item.isSponsored) {
+                                ReaderStatusChip(isSponsored = true)
+                            }
+                        }
                     }
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                    ) {
-                        Text(
-                            text = item.marketCategoryLabel ?: "صفحة",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
+                    if (!item.isSponsored && item.decision?.priorityBucket == FeedPriorityBucket.BOOSTED_INTEREST) {
+                        ReaderStatusChip(isBoostedInterest = true)
                     }
                     IconButton(
                         onClick = onToggleBookmark,
@@ -2186,22 +2459,111 @@ private fun StitchPageHighlightCard(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                    ReaderCardOverflowMenu(
+                        onPreferMore = onPreferMore,
+                        onMuteTopicOnly = onMuteTopicOnly
+                    )
                 }
             }
 
-            Text(
-                text = item.text,
-                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 26.sp),
-                color = MaterialTheme.colorScheme.onSurface
+            if (item.text.isNotBlank()) {
+                ReaderExpandableBodyText(
+                    text = item.text,
+                    collapsedMaxLines = 5
+                )
+            }
+
+            if (!item.imageUrl.isNullOrBlank()) {
+                val req = remember(item.imageUrl, cookieHeader) {
+                    ImageRequest.Builder(context)
+                        .data(item.imageUrl)
+                        .apply {
+                            if (!cookieHeader.isNullOrBlank()) addHeader("Cookie", cookieHeader)
+                            addHeader("User-Agent", userAgent)
+                        }
+                        .crossfade(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = req,
+                    contentDescription = "صورة المنشور",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .clickable(onClick = onOpenInFacebook)
+                )
+            }
+
+            ReaderStatsStrip(
+                likesLabel = item.likesLabel,
+                commentsLabel = combineCountLabel(item.commentsLabel, addedCommentsCount),
+                sharesLabel = item.sharesLabel,
+                onClickComments = onComment
             )
 
             ReaderLikeCommentBar(
                 isLiked = item.isLiked,
-                likesLabel = item.likesLabel,
-                commentsLabel = item.commentsLabel,
                 onLike = onLike,
-                onComment = onComment
+                onComment = onComment,
+                onOpenInFacebook = onOpenInFacebook
             )
+        }
+    }
+}
+
+@Composable
+private fun FoldedTopicPostCard(
+    reason: String,
+    author: String,
+    onReveal: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("reader_folded_post_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (author.isNotBlank()) {
+                    Text(
+                        text = "الكاتب: $author",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            TextButton(
+                onClick = onReveal,
+                modifier = Modifier.testTag("reader_folded_post_reveal_button")
+            ) {
+                Text("إظهار", style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }
@@ -2288,73 +2650,220 @@ private fun SavedBookmarkCard(
     }
 }
 
+/**
+ * Auto-detects paragraph direction so predominantly English posts align LTR
+ * while Arabic posts align RTL cleanly.
+ */
+private fun detectBodyLayoutDirection(text: String): LayoutDirection {
+    var arabicCount = 0
+    var latinCount = 0
+    for (ch in text) {
+        when (ch) {
+            in '\u0600'..'\u06FF', in '\u0750'..'\u077F', in '\u08A0'..'\u08FF' -> arabicCount++
+            in 'A'..'Z', in 'a'..'z' -> latinCount++
+        }
+    }
+    return if (latinCount >= 4 && latinCount > arabicCount) LayoutDirection.Ltr else LayoutDirection.Rtl
+}
+
+private fun combineCountLabel(baseLabel: String, added: Int): String {
+    if (added <= 0) return baseLabel
+    val trimmed = baseLabel.trim()
+    if (trimmed.isEmpty()) return added.toString()
+    val parsed = trimmed.toIntOrNull() ?: return trimmed
+    return (parsed + added).toString()
+}
+
+@Composable
+private fun ReaderExpandableBodyText(
+    text: String,
+    collapsedMaxLines: Int = 5,
+    modifier: Modifier = Modifier
+) {
+    var isExpanded by rememberSaveable(text.hashCode()) { mutableStateOf(false) }
+    var hasOverflow by remember(text) { mutableStateOf(false) }
+    val direction = remember(text) { detectBodyLayoutDirection(text) }
+
+    CompositionLocalProvider(LocalLayoutDirection provides direction) {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 25.sp),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Start,
+                maxLines = if (isExpanded) Int.MAX_VALUE else collapsedMaxLines,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { result ->
+                    if (!isExpanded) {
+                        hasOverflow = result.hasVisualOverflow
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (hasOverflow || isExpanded) {
+                Text(
+                    text = if (isExpanded) "عرض أقل" else "عرض المزيد",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clickable { isExpanded = !isExpanded }
+                        .padding(vertical = 2.dp)
+                        .testTag("reader_expand_body_toggle")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderCardOverflowMenu(
+    onPreferMore: () -> Unit,
+    onMuteTopicOnly: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier
+                .size(34.dp)
+                .testTag("reader_card_overflow_button")
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.MoreVert,
+                contentDescription = "خيارات المنشور",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            DropdownMenuItem(
+                text = { Text("أظهر المزيد من هذا") },
+                onClick = {
+                    expanded = false
+                    onPreferMore()
+                },
+                modifier = Modifier.testTag("reader_prefer_topic_more_button")
+            )
+            DropdownMenuItem(
+                text = { Text("امنع هذا الموضوع فقط") },
+                onClick = {
+                    expanded = false
+                    onMuteTopicOnly()
+                },
+                modifier = Modifier.testTag("reader_mute_topic_only_button")
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReaderStatsStrip(
+    likesLabel: String,
+    commentsLabel: String,
+    sharesLabel: String,
+    onClickComments: () -> Unit
+) {
+    val parts = buildList {
+        if (likesLabel.isNotBlank()) add("👍 $likesLabel")
+        if (commentsLabel.isNotBlank()) add("💬 $commentsLabel تعليق")
+        if (sharesLabel.isNotBlank()) add("↗ $sharesLabel مشاركة")
+    }
+    if (parts.isEmpty()) return
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClickComments)
+            .padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = parts.joinToString("  ·  "),
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 @Composable
 private fun ReaderStatusChip(
-    isNewInfo: Boolean,
+    isSponsored: Boolean = false,
+    isNewInfo: Boolean = false,
+    isBoostedInterest: Boolean = false,
     semanticHint: String? = null
 ) {
     val label = when {
+        isSponsored -> "مُموَّل"
+        isBoostedInterest -> "من اهتماماتك"
         isNewInfo -> "معلومات جديدة"
         !semanticHint.isNullOrBlank() && semanticHint != "نقاش أو توقع" && semanticHint != "موضوعات عامة" -> semanticHint
         else -> "تصفح طبيعي"
     }
+    val containerColor = when {
+        isSponsored -> MaterialTheme.colorScheme.surfaceContainerHigh
+        isBoostedInterest -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        isNewInfo -> MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when {
+        isSponsored -> MaterialTheme.colorScheme.onSurfaceVariant
+        isBoostedInterest || isNewInfo -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
     Surface(
         shape = RoundedCornerShape(50),
-        color = if (isNewInfo || !semanticHint.isNullOrBlank()) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        }
+        color = containerColor
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = if (isNewInfo || !semanticHint.isNullOrBlank()) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
+            fontWeight = if (isSponsored) FontWeight.Medium else FontWeight.SemiBold,
+            color = contentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
         )
     }
 }
 
 /**
- * Clean, distraction-free Like & Comment ONLY interaction bar inside the Innovative Reader.
- * Removes Share buttons and noisy reaction trays completely.
+ * Clean modern bottom action bar: Like (in-place sync), Comment (opens post Comments & Replies Sheet),
+ * and a compact quick open/share button.
  */
 @Composable
 private fun ReaderLikeCommentBar(
     isLiked: Boolean,
-    likesLabel: String,
-    commentsLabel: String,
     onLike: () -> Unit,
-    onComment: () -> Unit
+    onComment: () -> Unit,
+    onOpenInFacebook: () -> Unit
 ) {
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = if (isLiked) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
             } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
+                Color.Transparent
             },
-            border = BorderStroke(
-                1.dp,
-                if (isLiked) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            ),
             modifier = Modifier
                 .weight(1f)
-                .height(44.dp)
+                .height(42.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onLike)
                 .testTag("reader_like_button")
@@ -2372,15 +2881,9 @@ private fun ReaderLikeCommentBar(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = buildString {
-                        append(if (isLiked) "أعجبني" else "إعجاب")
-                        if (likesLabel.isNotBlank()) {
-                            append(" (")
-                            append(likesLabel)
-                            append(")")
-                        }
-                    },
+                    text = if (isLiked) "أعجبني" else "إعجاب",
                     style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isLiked) FontWeight.Bold else FontWeight.Medium,
                     color = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                 )
             }
@@ -2388,11 +2891,10 @@ private fun ReaderLikeCommentBar(
 
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            color = Color.Transparent,
             modifier = Modifier
                 .weight(1f)
-                .height(44.dp)
+                .height(42.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onComment)
                 .testTag("reader_comment_button")
@@ -2410,18 +2912,26 @@ private fun ReaderLikeCommentBar(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = buildString {
-                        append("تعليق")
-                        if (commentsLabel.isNotBlank()) {
-                            append(" (")
-                            append(commentsLabel)
-                            append(")")
-                        }
-                    },
+                    text = "تعليق",
                     style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
+        }
+
+        IconButton(
+            onClick = onOpenInFacebook,
+            modifier = Modifier
+                .size(42.dp)
+                .testTag("reader_open_post_button")
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                contentDescription = "فتح في فيسبوك",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }
@@ -2430,11 +2940,13 @@ private fun ReaderLikeCommentBar(
 @Composable
 private fun ReaderCommentBottomSheet(
     item: ExtractedFacebookItem,
+    comments: List<ExtractedComment>,
     onDismiss: () -> Unit,
-    onSubmitComment: (String) -> Unit,
+    onSubmitCommentOrReply: (parentCommentId: String?, text: String) -> Unit,
     onOpenPostComments: () -> Unit
 ) {
     var commentText by rememberSaveable(item.id) { mutableStateOf("") }
+    var replyingTo by remember(item.id) { mutableStateOf<ExtractedComment?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2443,70 +2955,285 @@ private fun ReaderCommentBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 560.dp)
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .imePadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "إضافة تعليق على منشور ${item.author}",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
-            OutlinedTextField(
-                value = commentText,
-                onValueChange = { commentText = it },
-                placeholder = { Text("اكتب تعليقك هنا...") },
-                minLines = 2,
-                maxLines = 5,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("reader_comment_input")
-            )
+            // Sheet Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Button(
-                    onClick = { onSubmitComment(commentText.trim()) },
-                    enabled = commentText.trim().isNotEmpty(),
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (comments.isNotEmpty()) "التعليقات (${comments.size})" else "التعليقات",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "منشور ${item.author}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TextButton(
+                    onClick = onOpenPostComments,
+                    modifier = Modifier.testTag("reader_sheet_open_browser_button")
+                ) {
+                    Text("فتح في المتصفح", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+            // Comments & Indented Replies List
+            if (comments.isEmpty()) {
+                Surface(
                     shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "لا توجد تعليقات ظاهرة بعد — اكتب أول تعليق بالأسفل أو افتح المنشور في المتصفح.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(items = comments, key = { it.id }) { comment ->
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CommentBubbleItem(
+                                comment = comment,
+                                isReply = false,
+                                onReply = { replyingTo = comment }
+                            )
+                            if (comment.replies.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 28.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    comment.replies.forEach { reply ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(2.dp)
+                                                    .height(44.dp)
+                                                    .background(
+                                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                                        RoundedCornerShape(2.dp)
+                                                    )
+                                            )
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                CommentBubbleItem(
+                                                    comment = reply,
+                                                    isReply = true,
+                                                    onReply = { replyingTo = comment }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+            // Active reply indicator
+            AnimatedVisibility(visible = replyingTo != null) {
+                replyingTo?.let { target ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "الرد على ${target.author}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { replyingTo = null },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "إلغاء الرد",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Composer Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = commentText,
+                    onValueChange = { commentText = it },
+                    placeholder = {
+                        Text(
+                            text = replyingTo?.let { "الرد على ${it.author}..." } ?: "اكتب تعليقًا...",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    },
+                    minLines = 1,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(22.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .testTag("reader_comment_input")
+                )
+                Button(
+                    onClick = {
+                        val toSend = commentText.trim()
+                        if (toSend.isNotEmpty()) {
+                            val parentId = replyingTo?.id
+                            commentText = ""
+                            replyingTo = null
+                            onSubmitCommentOrReply(parentId, toSend)
+                        }
+                    },
+                    enabled = commentText.trim().isNotEmpty(),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier
+                        .size(48.dp)
                         .testTag("reader_comment_submit_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.Send,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                        contentDescription = "إرسال",
+                        modifier = Modifier.size(20.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("إرسال التعليق")
-                }
-                OutlinedButton(
-                    onClick = onOpenPostComments,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Text("فتح التعليقات")
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun CommentBubbleItem(
+    comment: ExtractedComment,
+    isReply: Boolean,
+    onReply: () -> Unit
+) {
+    val direction = remember(comment.text) { detectBodyLayoutDirection(comment.text) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .size(if (isReply) 28.dp else 34.dp)
+                .clip(CircleShape)
+                .background(
+                    MaterialTheme.colorScheme.primary.copy(alpha = if (isReply) 0.10f else 0.14f)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = comment.author.firstOrNull()?.toString() ?: "م",
+                style = if (isReply) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = comment.author,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides direction) {
+                        Text(
+                            text = comment.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Start,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 8.dp)
+            ) {
+                if (comment.timestampLabel.isNotBlank()) {
+                    Text(
+                        text = comment.timestampLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = "رد",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clickable(onClick = onReply)
+                        .padding(vertical = 2.dp)
+                        .testTag("reader_reply_comment_button")
+                )
+            }
         }
     }
 }

@@ -90,11 +90,6 @@ fun LocalAiPrivacyScreen(
     onImportModelFile: (Uri, String) -> Unit,
     onRunPaddleOcrSelfTest: () -> Unit,
     onClearImportMessage: () -> Unit,
-    onExportDatabaseJson: (Uri) -> Unit,
-    onExportDatabaseCsv: (Uri) -> Unit,
-    onReclassifyDatabase: () -> Unit,
-    onPruneExpiredDatabase: () -> Unit,
-    onClearDatabaseMessage: () -> Unit,
     onClearWaveHistory: () -> Unit,
     onStopAllAnalysis: () -> Unit,
     onOpenLocalAiLab: () -> Unit = {},
@@ -104,7 +99,6 @@ fun LocalAiPrivacyScreen(
 ) {
     val context = LocalContext.current
     val engine = uiState.engineStatus
-    val dbStats = uiState.localDatabaseStats
 
     var showClearConfirm by remember { mutableStateOf(false) }
     var showEngineInfoDialog by remember { mutableStateOf(false) }
@@ -115,22 +109,6 @@ fun LocalAiPrivacyScreen(
     ) { uri ->
         if (uri != null) {
             onImportModelFile(uri, pendingImportTarget)
-        }
-    }
-
-    val jsonExportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) {
-            onExportDatabaseJson(uri)
-        }
-    }
-
-    val csvExportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
-        if (uri != null) {
-            onExportDatabaseCsv(uri)
         }
     }
 
@@ -214,7 +192,7 @@ fun LocalAiPrivacyScreen(
                             StatusDetailRow(
                                 icon = Icons.Outlined.Storage,
                                 label = "البيانات المحفوظة",
-                                value = "مؤشرات منظمة ومتجهات INT8 محليًا (Room v3)",
+                                value = "تفضيلات محلية فقط (DataStore)",
                                 highlight = false
                             )
                         }
@@ -266,206 +244,6 @@ fun LocalAiPrivacyScreen(
                                 Icon(Icons.Outlined.Troubleshoot, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("حالة محرك التحليل المحلي والتوافق (16KB)")
-                            }
-                        }
-                    }
-                }
-
-                // 1B. Local Room Semantic Database Diagnostics & JSON/CSV Export
-                item {
-                    Card(
-                        shape = RoundedCornerShape(22.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("room_database_stats_card")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "قاعدة بيانات Room الدلالية",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                                ) {
-                                    Text(
-                                        text = "احتفاظ ${dbStats.retentionDays} يومًا",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = "تحفظ المؤشرات المنظمة ومتجهات التضمين المضغوطة (384 بايت/منشور) دون نص المنشور الخام، لتتبع نمو الاهتمامات والفرص عبر 7 إلى 90 يومًا.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                DbStatTile(
-                                    label = "سجلات فريدة",
-                                    value = dbStats.uniqueRecordsCount.toString(),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                DbStatTile(
-                                    label = "متجهات INT8",
-                                    value = dbStats.storedVectorsCount.toString(),
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                DbStatTile(
-                                    label = "مجموعات ناشئة",
-                                    value = dbStats.discoveredClustersCount.toString(),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                DbStatTile(
-                                    label = "حجم القاعدة",
-                                    value = formatDbSizeArabic(dbStats.databaseSizeBytes),
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-
-                            val spanText = if (dbStats.oldestRecordMs != null && dbStats.newestRecordMs != null) {
-                                "النطاق الزمني المسجل: ${formatShortDate(dbStats.oldestRecordMs)} — ${formatShortDate(dbStats.newestRecordMs)}"
-                            } else {
-                                "القاعدة جاهزة وتبدأ بالتسجيل الصامت تلقائيًا أثناء التصفح."
-                            }
-                            Text(
-                                text = spanText,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
-                            if (uiState.isDatabaseOperationBusy) {
-                                LinearProgressIndicator(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-
-                            if (uiState.databaseActionMessage != null) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.09f),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = uiState.databaseActionMessage,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        TextButton(onClick = onClearDatabaseMessage) {
-                                            Text("حسنًا")
-                                        }
-                                    }
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { jsonExportLauncher.launch("wave_market_pulse.json") },
-                                    enabled = !uiState.isDatabaseOperationBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("export_room_json_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.DataObject,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("تصدير JSON", style = MaterialTheme.typography.labelMedium)
-                                }
-                                OutlinedButton(
-                                    onClick = { csvExportLauncher.launch("wave_market_pulse.csv") },
-                                    enabled = !uiState.isDatabaseOperationBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("export_room_csv_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.TableChart,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("تصدير CSV", style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = onReclassifyDatabase,
-                                    enabled = !uiState.isDatabaseOperationBusy && dbStats.storedVectorsCount > 0,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("reclassify_room_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.AutoFixHigh,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("إعادة تصنيف", style = MaterialTheme.typography.labelMedium)
-                                }
-                                OutlinedButton(
-                                    onClick = onPruneExpiredDatabase,
-                                    enabled = !uiState.isDatabaseOperationBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("prune_room_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.CleaningServices,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("تنظيف 180 يوم", style = MaterialTheme.typography.labelMedium)
-                                }
                             }
                         }
                     }
@@ -962,49 +740,5 @@ private fun StatusDetailRow(
             )
         }
     }
-}
-
-@Composable
-private fun DbStatTile(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    }
-}
-
-private fun formatDbSizeArabic(bytes: Long): String {
-    if (bytes <= 0L) return "0 ك.ب"
-    val kb = bytes / 1024.0
-    return if (kb < 1024.0) {
-        String.format(java.util.Locale.US, "%.1f ك.ب", kb)
-    } else {
-        String.format(java.util.Locale.US, "%.2f م.ب", kb / 1024.0)
-    }
-}
-
-private fun formatShortDate(epochMs: Long): String {
-    val sdf = java.text.SimpleDateFormat("yyyy/MM/dd", java.util.Locale.US)
-    return sdf.format(java.util.Date(epochMs))
 }
 

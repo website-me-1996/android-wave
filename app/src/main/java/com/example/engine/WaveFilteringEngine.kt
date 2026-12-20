@@ -1,9 +1,12 @@
 package com.example.engine
 
 import com.example.domain.model.AnalysisMode
+import com.example.domain.model.CatalogTopic
 import com.example.domain.model.ContentPatternCategory
+import com.example.domain.model.E5InputPrefix
 import com.example.domain.model.EngineRuntimeTelemetry
 import com.example.domain.model.FeedPost
+import com.example.domain.model.FeedPriorityBucket
 import com.example.domain.model.FilterAction
 import com.example.domain.model.FilteringConfig
 import com.example.domain.model.FilteringPhase
@@ -12,6 +15,7 @@ import com.example.domain.model.RepetitionClassification
 import com.example.domain.model.TopicOverride
 import com.example.domain.model.TopicWave
 import com.example.domain.model.WaveTimelinePoint
+import com.example.domain.model.WaveTopicCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +48,26 @@ class WaveFilteringEngine(
         private const val MAX_CLUSTER_TOKENS = 64
         private const val MIN_TEXT_LENGTH_FOR_ANALYSIS = 10
         private const val DEFAULT_TEMP_ALLOW_MINUTES = 30L
+        const val AFFINITY_BOOST_THRESHOLD = 0.35f
+        private const val E5_TOPIC_SIMILARITY_THRESHOLD = 0.72f
+        private const val LITE_TOPIC_SIMILARITY_THRESHOLD = 0.78f
+        private const val TOPIC_CONFIDENCE_MARGIN = 0.05f
     }
+
+    /**
+     * Result of classifying a single post's text/OCR against [WaveTopicCatalog].
+     */
+    data class TopicClassification(
+        val topic: CatalogTopic,
+        val combinedScore: Float,
+        val semanticScore: Float,
+        val keywordHits: Int
+    )
+
+    private data class CachedDecision(
+        val configSignature: Int,
+        val decision: PostFilterDecision
+    )
 
     private class InternalCluster(
         val id: String,
@@ -96,10 +119,17 @@ class WaveFilteringEngine(
 
     private val stateMutex = Mutex()
     private val embedderLock = ReentrantReadWriteLock()
+    @Volatile
+    private var prototypeEmbeddingsCache: Map<String, FloatArray>? = null
     private val clusters = LinkedHashMap<String, InternalCluster>()
-    private val seenDecisions = object : LinkedHashMap<String, PostFilterDecision>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PostFilterDecision>?): Boolean {
+    private val seenDecisions = object : LinkedHashMap<String, CachedDecision>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedDecision>?): Boolean {
             return size > MAX_SEEN_POSTS
+        }
+    }
+    private val seenPostIds = object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > MAX_SEEN_POSTS * 2
         }
     }
     private val rollingWindowTopicIds = ArrayDeque<String>()
@@ -125,9 +155,187 @@ class WaveFilteringEngine(
 
     fun swapEmbedder(newEmbedder: SemanticEmbedder) {
         embedderLock.write {
+            prototypeEmbeddingsCache = null
             embedder.close()
             embedder = newEmbedder
         }
+    }
+
+    /**
+     * Classifies raw post text (never author name) against the built-in Arabic/English
+     * [WaveTopicCatalog] using hybrid semantic cosine similarity + normalized keyword matching.
+     * Safe to call even when the ONNX model is unloaded (falls back to keyword matching).
+     */
+    fun classifyCatalogTopic(rawText: String, precomputedEmbedding: FloatArray? = null): TopicClassification? {
+        if (rawText.isBlank()) return null
+        val normalized = ArabicTextNormalizer.normalizeWithFranco(rawText)
+        val rawWords = normalized.split(' ').filter { it.isNotEmpty() }.toHashSet()
+        val stemmedTokens = ArabicTextNormalizer.tokenize(rawText).toHashSet()
+
+        val embeddingForSemantic: FloatArray = if (precomputedEmbedding != null && precomputedEmbedding.isNotEmpty()) {
+            precomputedEmbedding
+        } else {
+            embedderLock.read {
+                val vec = runCatching { embedder.analyze(rawText, E5InputPrefix.PASSAGE) }.getOrNull()
+                if (vec != null && vec.analysisMode != AnalysisMode.UNAVAILABLE && vec.embedding.isNotEmpty()) {
+                    vec.embedding
+                } else {
+                    FloatArray(0)
+                }
+            }
+        }
+
+        val hasSemantic = embeddingForSemantic.isNotEmpty()
+        val prototypes = if (hasSemantic) ensurePrototypeEmbeddings() else emptyMap()
+        val isRealOnnx = hasSemantic && embedderLock.read { embedder.isOnnxModelLoaded }
+        val isFullE5 = isRealOnnx && embedderLock.read {
+            val name = embedder.backendDisplayName
+            !name.contains("Lite", ignoreCase = true) && !name.contains("اختباري")
+        }
+        val semanticThreshold = if (isFullE5) {
+            E5_TOPIC_SIMILARITY_THRESHOLD
+        } else {
+            LITE_TOPIC_SIMILARITY_THRESHOLD
+        }
+
+        val scored = ArrayList<TopicClassification>(WaveTopicCatalog.all.size)
+        for (topic in WaveTopicCatalog.all) {
+            val kwHits = countNormalizedKeywordHits(normalized, rawWords, stemmedTokens, topic.keywords)
+            val protoVec = prototypes[topic.id]
+            val sim = if (hasSemantic && protoVec != null && protoVec.isNotEmpty()) {
+                cosineSimilarity(embeddingForSemantic, protoVec).coerceAtLeast(0f)
+            } else {
+                0f
+            }
+
+            // Combine whole-word keyword evidence with semantic similarity.
+            val kwScore = when {
+                kwHits >= 3 -> 1.0f
+                kwHits == 2 -> 0.88f
+                kwHits == 1 -> 0.72f
+                else -> 0f
+            }
+            val combined = when {
+                isRealOnnx && kwHits > 0 -> (0.55f * sim + 0.65f * kwScore).coerceAtMost(1.2f)
+                isRealOnnx -> sim
+                kwHits > 0 -> kwScore + (sim * 0.25f)
+                else -> 0f
+            }
+
+            scored.add(
+                TopicClassification(
+                    topic = topic,
+                    combinedScore = combined,
+                    semanticScore = sim,
+                    keywordHits = kwHits
+                )
+            )
+        }
+
+        if (scored.isEmpty()) return null
+        scored.sortByDescending { it.combinedScore }
+        val best = scored[0]
+        val secondBest = scored.getOrNull(1)
+
+        // Conservative fail-open rule: require explicit whole-word keyword match OR high semantic
+        // confidence with a clear margin over the second-best topic. Otherwise return null (NORMAL).
+        val qualifies = when {
+            best.keywordHits >= 1 -> true
+            isRealOnnx &&
+                best.semanticScore >= semanticThreshold &&
+                (secondBest == null || (best.semanticScore - secondBest.semanticScore) >= TOPIC_CONFIDENCE_MARGIN) -> true
+            else -> false
+        }
+        return if (qualifies) best else null
+    }
+
+    private fun ensurePrototypeEmbeddings(): Map<String, FloatArray> {
+        prototypeEmbeddingsCache?.let { return it }
+        return embedderLock.read {
+            prototypeEmbeddingsCache?.let { return@read it }
+            val built = LinkedHashMap<String, FloatArray>(WaveTopicCatalog.all.size)
+            for (topic in WaveTopicCatalog.all) {
+                val vec = runCatching {
+                    embedder.analyze(topic.prototypeText, E5InputPrefix.QUERY)
+                }.getOrNull()
+                if (vec != null && vec.analysisMode != AnalysisMode.UNAVAILABLE && vec.embedding.isNotEmpty()) {
+                    built[topic.id] = vec.embedding
+                }
+            }
+            if (built.isNotEmpty()) {
+                prototypeEmbeddingsCache = built
+            }
+            built
+        }
+    }
+
+    private fun matchesWholeWordOrPhrase(
+        normalizedText: String,
+        rawWords: Set<String>,
+        stemmedTokens: Set<String>,
+        rawKeyword: String
+    ): Boolean {
+        val normKw = ArabicTextNormalizer.normalizeWithFranco(rawKeyword)
+        if (normKw.isEmpty()) return false
+        if (normKw.contains(' ')) {
+            return " $normalizedText ".contains(" $normKw ")
+        }
+        if (normKw in rawWords || normKw in stemmedTokens) return true
+        val stemmedKw = ArabicTextNormalizer.tokenize(rawKeyword).firstOrNull()
+        return stemmedKw != null && (stemmedKw in stemmedTokens || stemmedKw in rawWords)
+    }
+
+    private fun findMatchedCustomKeyword(rawText: String, keywords: Set<String>): String? {
+        if (keywords.isEmpty() || rawText.isBlank()) return null
+        val normalized = ArabicTextNormalizer.normalizeWithFranco(rawText)
+        val rawWords = normalized.split(' ').filter { it.isNotEmpty() }.toHashSet()
+        val stemmedTokens = ArabicTextNormalizer.tokenize(rawText).toHashSet()
+        for (kw in keywords) {
+            val trimmed = kw.trim()
+            if (trimmed.isEmpty()) continue
+            if (matchesWholeWordOrPhrase(normalized, rawWords, stemmedTokens, trimmed)) {
+                return trimmed
+            }
+        }
+        return null
+    }
+
+    private fun countNormalizedKeywordHits(
+        normalizedText: String,
+        rawWords: Set<String>,
+        stemmedTokens: Set<String>,
+        keywords: Set<String>
+    ): Int {
+        if (keywords.isEmpty()) return 0
+        var count = 0
+        for (kw in keywords) {
+            if (matchesWholeWordOrPhrase(normalizedText, rawWords, stemmedTokens, kw)) {
+                count++
+            }
+        }
+        return count
+    }
+
+    private fun configRuleSignature(config: FilteringConfig): Int {
+        var h = config.filteringEnabled.hashCode()
+        h = 31 * h + config.blockedTopicIds.hashCode()
+        h = 31 * h + config.blockedKeywords.hashCode()
+        h = 31 * h + config.preferredTopicIds.hashCode()
+        h = 31 * h + config.preferredKeywords.hashCode()
+        h = 31 * h + config.focusOnlyOnInterests.hashCode()
+        h = 31 * h + config.topicAffinityScores.hashCode()
+        h = 31 * h + config.excludedTopicIds.hashCode()
+        h = 31 * h + config.filterTextAndImages.hashCode()
+        h = 31 * h + config.filterContentPatterns.hashCode()
+        h = 31 * h + config.similarityThreshold.hashCode()
+        return h
+    }
+
+    private fun markPostAnalyzedLocked(postId: String): Boolean {
+        if (postId in seenPostIds) return false
+        seenPostIds[postId] = true
+        totalAnalyzedUnique++
+        return true
     }
 
     fun isUsingOnnxModel(): Boolean = embedderLock.read { embedder.isOnnxModelLoaded }
@@ -150,16 +358,17 @@ class WaveFilteringEngine(
     suspend fun evaluateAsync(post: FeedPost, config: FilteringConfig): PostFilterDecision =
         withContext(Dispatchers.Default) {
             // 1. Fast non-blocking mutex cache / pause check (< 0.1ms)
+            val ruleSig = configRuleSignature(config)
             val initialNow = nowProvider()
             val fastHit = stateMutex.withLock {
-                val cached = lookupCachedDecisionLocked(post.id, config, initialNow)
+                val cached = lookupCachedDecisionLocked(post.id, config, ruleSig, initialNow)
                 if (cached != null) return@withLock cached
                 if (!config.filteringEnabled) return@withLock buildPausedDecision(post.id)
                 null
             }
             if (fastHit != null) return@withContext fastHit
 
-            // 2. Lock-free text preparation
+            // 2. Lock-free text preparation — STRICTLY post.text + optional post.ocrText (NEVER post.author!)
             val combinedText = buildString {
                 append(post.text.trim())
                 if (config.filterTextAndImages && post.ocrText.isNotBlank()) {
@@ -172,11 +381,11 @@ class WaveFilteringEngine(
             if (combinedText.length < MIN_TEXT_LENGTH_FOR_ANALYSIS && !hasImageHash) {
                 return@withContext stateMutex.withLock {
                     val now = nowProvider()
-                    val recheck = lookupCachedDecisionLocked(post.id, config, now)
+                    val recheck = lookupCachedDecisionLocked(post.id, config, ruleSig, now)
                     if (recheck != null) return@withLock recheck
                     if (!config.filteringEnabled) return@withLock buildPausedDecision(post.id)
 
-                    totalAnalyzedUnique++
+                    markPostAnalyzedLocked(post.id)
                     val decision = PostFilterDecision(
                         postId = post.id,
                         topicId = null,
@@ -188,7 +397,7 @@ class WaveFilteringEngine(
                         phase = FilteringPhase.NORMAL,
                         reason = "محتوى قصير — يعرض بشكل طبيعي"
                     )
-                    seenDecisions[post.id] = decision
+                    seenDecisions[post.id] = CachedDecision(ruleSig, decision)
                     publishStateLocked(config)
                     decision
                 }
@@ -206,32 +415,80 @@ class WaveFilteringEngine(
                 }
             }
 
+            val isSemanticUnavailable = vectorInfo.analysisMode == AnalysisMode.UNAVAILABLE ||
+                vectorInfo.embedding.isEmpty()
+
+            // 3A. Hybrid Per-Post Personal Feed Classification (works with ONNX + offline keywords)
+            val precomputedVec = if (isSemanticUnavailable) null else vectorInfo.embedding
+            val catalogMatch = try {
+                classifyCatalogTopic(combinedText, precomputedVec)
+            } catch (_: Throwable) {
+                null
+            }
+            val matchedBlockedKw = findMatchedCustomKeyword(combinedText, config.blockedKeywords)
+            val matchedPreferredKw = findMatchedCustomKeyword(combinedText, config.preferredKeywords)
+
+            val personalDecision = evaluatePersonalFeedRules(
+                postId = post.id,
+                catalogMatch = catalogMatch,
+                matchedBlockedKw = matchedBlockedKw,
+                matchedPreferredKw = matchedPreferredKw,
+                config = config
+            )
+            if (personalDecision != null) {
+                return@withContext stateMutex.withLock {
+                    val now = nowProvider()
+                    val recheck = lookupCachedDecisionLocked(post.id, config, ruleSig, now)
+                    if (recheck != null) return@withLock recheck
+                    if (!config.filteringEnabled) return@withLock buildPausedDecision(post.id)
+
+                    val isNewPost = markPostAnalyzedLocked(post.id)
+                    if (isNewPost && personalDecision.action == FilterAction.COLLAPSE) {
+                        totalCollapsed++
+                    }
+                    seenDecisions[post.id] = CachedDecision(ruleSig, personalDecision)
+                    publishStateLocked(config)
+                    personalDecision
+                }
+            }
+
             // 3B. Strict Unavailable Guard: when full Multilingual E5 ONNX is not loaded/failed,
-            // pause semantic filtering cleanly without fabricating waves or collapsing posts.
-            if (vectorInfo.analysisMode == AnalysisMode.UNAVAILABLE || vectorInfo.embedding.isEmpty()) {
+            // pause semantic wave clustering cleanly (or softly fold if focusOnlyOnInterests is active).
+            if (isSemanticUnavailable) {
                 return@withContext stateMutex.withLock {
                     val reason = vectorInfo.failureReason
                         ?: "التحليل الدلالي متوقف — نموذج Multilingual E5 Small INT8 غير محمّل"
                     lastErrorMessage = reason
-                    publishStateLocked(config)
-                    PostFilterDecision(
+                    val isFocusFold = config.focusOnlyOnInterests
+                    val isNewPost = markPostAnalyzedLocked(post.id)
+                    if (isNewPost && isFocusFold) {
+                        totalCollapsed++
+                    }
+                    val decision = PostFilterDecision(
                         postId = post.id,
-                        topicId = null,
-                        topicTitle = null,
-                        action = FilterAction.ALLOW_ON_ERROR,
+                        topicId = catalogMatch?.topic?.id,
+                        topicTitle = catalogMatch?.topic?.arabicLabel,
+                        action = if (isFocusFold) FilterAction.COLLAPSE else FilterAction.ALLOW_ON_ERROR,
                         classification = RepetitionClassification.LOW_CONFIDENCE,
-                        similarityScore = 0f,
+                        similarityScore = catalogMatch?.combinedScore ?: 0f,
                         noveltyScore = 1f,
                         phase = FilteringPhase.NORMAL,
-                        reason = reason
+                        reason = if (isFocusFold) "أُخفي مؤقتًا — خارج وضع «اهتماماتي فقط»" else reason,
+                        priorityBucket = FeedPriorityBucket.NORMAL,
+                        priorityScore = if (isFocusFold) -0.5f else 0f,
+                        matchedCatalogTopicId = catalogMatch?.topic?.id,
+                        matchedCatalogTopicLabel = catalogMatch?.topic?.arabicLabel
                     )
+                    seenDecisions[post.id] = CachedDecision(ruleSig, decision)
+                    publishStateLocked(config)
+                    decision
                 }
             }
 
             // 4. Fast non-blocking mutex state update & StateFlow publish (< 1ms)
             stateMutex.withLock {
                 val now = nowProvider()
-                val recheck = lookupCachedDecisionLocked(post.id, config, now)
+                val recheck = lookupCachedDecisionLocked(post.id, config, ruleSig, now)
                 if (recheck != null) return@withLock recheck
                 if (!config.filteringEnabled) return@withLock buildPausedDecision(post.id)
 
@@ -242,6 +499,8 @@ class WaveFilteringEngine(
                         hasImageHash = hasImageHash,
                         fingerprint = fingerprint,
                         vectorInfo = vectorInfo,
+                        catalogMatch = catalogMatch,
+                        ruleSig = ruleSig,
                         config = config,
                         now = now
                     )
@@ -258,12 +517,101 @@ class WaveFilteringEngine(
     fun evaluate(post: FeedPost, config: FilteringConfig): PostFilterDecision =
         runBlocking(Dispatchers.Default) { evaluateAsync(post, config) }
 
+    /**
+     * Evaluates strict per-post priority rules 1 (BLOCKED_TOPIC) and 2 (BOOSTED_INTEREST).
+     * Returns null when the post should continue into wave clustering (priority 3) / NORMAL (priority 4).
+     */
+    private fun evaluatePersonalFeedRules(
+        postId: String,
+        catalogMatch: TopicClassification?,
+        matchedBlockedKw: String?,
+        matchedPreferredKw: String?,
+        config: FilteringConfig
+    ): PostFilterDecision? {
+        val topicId = catalogMatch?.topic?.id
+        val topicLabel = catalogMatch?.topic?.arabicLabel
+
+        // Priority 1: BLOCKED_TOPIC (never blocks the author — only this post!)
+        if (topicId != null && topicId in config.blockedTopicIds) {
+            return PostFilterDecision(
+                postId = postId,
+                topicId = topicId,
+                topicTitle = topicLabel,
+                action = FilterAction.COLLAPSE,
+                classification = RepetitionClassification.REPEATED_TOPIC,
+                similarityScore = catalogMatch.combinedScore,
+                noveltyScore = 0f,
+                phase = FilteringPhase.LIMITED,
+                reason = "أُخفي منشور ($topicLabel) — باقي منشورات الكاتب ما زالت ظاهرة",
+                priorityBucket = FeedPriorityBucket.BLOCKED_TOPIC,
+                priorityScore = -1.0f,
+                matchedCatalogTopicId = topicId,
+                matchedCatalogTopicLabel = topicLabel
+            )
+        }
+        if (matchedBlockedKw != null) {
+            return PostFilterDecision(
+                postId = postId,
+                topicId = topicId,
+                topicTitle = topicLabel ?: matchedBlockedKw,
+                action = FilterAction.COLLAPSE,
+                classification = RepetitionClassification.REPEATED_TOPIC,
+                similarityScore = 1.0f,
+                noveltyScore = 0f,
+                phase = FilteringPhase.LIMITED,
+                reason = "أُخفي منشور (كلمة محظورة: $matchedBlockedKw) — باقي منشورات الكاتب ما زالت ظاهرة",
+                priorityBucket = FeedPriorityBucket.BLOCKED_TOPIC,
+                priorityScore = -1.0f,
+                matchedCatalogTopicId = topicId,
+                matchedCatalogTopicLabel = topicLabel
+            )
+        }
+
+        // Priority 2: BOOSTED_INTEREST (preferred topic / keyword / high local affinity score)
+        val affinity = if (topicId != null) config.topicAffinityScores[topicId] ?: 0f else 0f
+        val isPreferredTopic = topicId != null && topicId in config.preferredTopicIds
+        val isHighAffinity = topicId != null && affinity >= AFFINITY_BOOST_THRESHOLD
+        if (isPreferredTopic || matchedPreferredKw != null || isHighAffinity) {
+            val baseBoost = when {
+                isPreferredTopic -> 1.0f
+                matchedPreferredKw != null -> 0.9f
+                else -> 0.6f
+            }
+            val score = (baseBoost + affinity.coerceAtLeast(0f)).coerceAtMost(3.0f)
+            val reasonLabel = when {
+                isPreferredTopic && topicLabel != null -> "من اهتماماتك ($topicLabel)"
+                matchedPreferredKw != null -> "من اهتماماتك ($matchedPreferredKw)"
+                topicLabel != null -> "من اهتماماتك ($topicLabel)"
+                else -> "من اهتماماتك"
+            }
+            return PostFilterDecision(
+                postId = postId,
+                topicId = topicId,
+                topicTitle = topicLabel,
+                action = FilterAction.ALLOW,
+                classification = RepetitionClassification.DISTINCT_TOPIC,
+                similarityScore = catalogMatch?.combinedScore ?: 1.0f,
+                noveltyScore = 1.0f,
+                phase = FilteringPhase.NORMAL,
+                reason = reasonLabel,
+                priorityBucket = FeedPriorityBucket.BOOSTED_INTEREST,
+                priorityScore = score,
+                matchedCatalogTopicId = topicId,
+                matchedCatalogTopicLabel = topicLabel
+            )
+        }
+        return null
+    }
+
     private fun lookupCachedDecisionLocked(
         postId: String,
         config: FilteringConfig,
+        ruleSig: Int,
         now: Long
     ): PostFilterDecision? {
-        val cached = seenDecisions[postId] ?: return null
+        val cachedEntry = seenDecisions[postId] ?: return null
+        if (cachedEntry.configSignature != ruleSig) return null
+        val cached = cachedEntry.decision
         if (!config.filteringEnabled) {
             return cached.copy(action = FilterAction.BYPASS_PAUSED, reason = "الفلترة متوقفة مؤقتًا")
         }
@@ -311,6 +659,8 @@ class WaveFilteringEngine(
         hasImageHash: Boolean,
         fingerprint: Long,
         vectorInfo: SemanticAnalysisVector,
+        catalogMatch: TopicClassification?,
+        ruleSig: Int,
         config: FilteringConfig,
         now: Long
     ): PostFilterDecision {
@@ -400,13 +750,17 @@ class WaveFilteringEngine(
         }
 
         // Update rolling window of unique posts
-        totalAnalyzedUnique++
+        val isNewPost = markPostAnalyzedLocked(post.id)
         cluster.similarPostCount++
         cluster.lastSeenAtMs = now
         pushToRollingWindow(cluster.id, config.rollingWindowSize.coerceIn(5, 25))
 
         // Check recovery on OTHER active waves whose density has subsided in the rolling window
         evaluatePassiveRecoveryForOtherWaves(cluster.id, config, now)
+
+        val matchedCatId = catalogMatch?.topic?.id
+        val matchedCatLabel = catalogMatch?.topic?.arabicLabel
+        val focusSoftFold = config.focusOnlyOnInterests
 
         // Respect content-pattern toggle (e.g., achievements or memes)
         val isPatternCategory = cluster.category == ContentPatternCategory.ACHIEVEMENT ||
@@ -417,14 +771,19 @@ class WaveFilteringEngine(
                 postId = post.id,
                 topicId = cluster.id,
                 topicTitle = cluster.title,
-                action = FilterAction.ALLOW,
+                action = if (focusSoftFold) FilterAction.COLLAPSE else FilterAction.ALLOW,
                 classification = classification,
                 similarityScore = bestSimilarity,
                 noveltyScore = noveltyScore,
                 phase = FilteringPhase.NORMAL,
-                reason = "فلترة أنماط المحتوى غير مفعّلة"
+                reason = if (focusSoftFold) "أُخفي مؤقتًا — خارج وضع «اهتماماتي فقط»" else "فلترة أنماط المحتوى غير مفعّلة",
+                priorityBucket = FeedPriorityBucket.NORMAL,
+                priorityScore = if (focusSoftFold) -0.5f else 0f,
+                matchedCatalogTopicId = matchedCatId,
+                matchedCatalogTopicLabel = matchedCatLabel
             )
-            seenDecisions[post.id] = decision
+            if (isNewPost && focusSoftFold) totalCollapsed++
+            seenDecisions[post.id] = CachedDecision(ruleSig, decision)
             publishStateLocked(config)
             return decision
         }
@@ -445,25 +804,46 @@ class WaveFilteringEngine(
                     "الموضوع مستثنى من الفلترة"
                 } else {
                     "تم السماح بهذا الموضوع مؤقتًا"
-                }
+                },
+                priorityBucket = FeedPriorityBucket.NORMAL,
+                priorityScore = 0f,
+                matchedCatalogTopicId = matchedCatId,
+                matchedCatalogTopicLabel = matchedCatLabel
             )
-            seenDecisions[post.id] = decision
+            seenDecisions[post.id] = CachedDecision(ruleSig, decision)
             publishStateLocked(config)
             return decision
         }
 
         // Evaluate 4-stage adaptive filtering state machine for this cluster
         val recentDensity = rollingWindowTopicIds.count { it == cluster.id }
-        val action = applyStateMachine(cluster, recentDensity, classification, noveltyScore, config, now)
+        val rawAction = applyStateMachine(cluster, recentDensity, classification, noveltyScore, config, now)
+
+        val isWaveFold = rawAction == FilterAction.COLLAPSE
+        val action = if (!isWaveFold && focusSoftFold && rawAction == FilterAction.ALLOW) {
+            FilterAction.COLLAPSE
+        } else {
+            rawAction
+        }
 
         if (action == FilterAction.COLLAPSE) {
-            cluster.collapsedCount++
-            totalCollapsed++
+            if (isWaveFold) cluster.collapsedCount++
+            if (isNewPost) totalCollapsed++
         } else if (action == FilterAction.ALLOW || action == FilterAction.ALLOW_REPRESENTATIVE) {
             cluster.lastAllowedAtMs = now
         }
 
-        val reason = buildDecisionReason(cluster, action, classification, config)
+        val reason = if (!isWaveFold && focusSoftFold && action == FilterAction.COLLAPSE) {
+            "أُخفي مؤقتًا — خارج وضع «اهتماماتي فقط»"
+        } else {
+            buildDecisionReason(cluster, action, classification, config)
+        }
+        val bucket = if (isWaveFold) FeedPriorityBucket.FOLDED_WAVE else FeedPriorityBucket.NORMAL
+        val pScore = when {
+            isWaveFold -> -0.6f
+            action == FilterAction.COLLAPSE -> -0.5f
+            else -> 0f
+        }
         val decision = PostFilterDecision(
             postId = post.id,
             topicId = cluster.id,
@@ -473,9 +853,13 @@ class WaveFilteringEngine(
             similarityScore = bestSimilarity,
             noveltyScore = noveltyScore,
             phase = cluster.phase,
-            reason = reason
+            reason = reason,
+            priorityBucket = bucket,
+            priorityScore = pScore,
+            matchedCatalogTopicId = matchedCatId,
+            matchedCatalogTopicLabel = matchedCatLabel
         )
-        seenDecisions[post.id] = decision
+        seenDecisions[post.id] = CachedDecision(ruleSig, decision)
         lastErrorMessage = null
         publishStateLocked(config)
         return decision
@@ -749,6 +1133,7 @@ class WaveFilteringEngine(
         stateMutex.withLock {
             clusters.clear()
             seenDecisions.clear()
+            seenPostIds.clear()
             rollingWindowTopicIds.clear()
             totalAnalyzedUnique = 0
             totalCollapsed = 0

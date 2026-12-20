@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,14 +38,17 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -59,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.model.FilteringPreset
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.TopicOverride
+import com.example.domain.model.WaveTopicCatalog
 import com.example.ui.WaveUiState
 import kotlin.math.roundToInt
 
@@ -71,12 +77,11 @@ import kotlin.math.roundToInt
  * 3. تفضيلات الفلترة والمظهر (Presets, cooldown, switches, theme, excluded topics, advanced controls)
  * 4. الذكاء المحلي والخصوصية (ONNX/PaddleOCR engine, permissions, data deletion, optional guide)
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FilteringSettingsScreen(
     uiState: WaveUiState,
     onBack: () -> Unit,
-    onOpenMarketPulse: () -> Unit,
     onOpenDashboard: () -> Unit,
     onOpenWaves: () -> Unit,
     onOpenDemoFeed: () -> Unit,
@@ -94,10 +99,21 @@ fun FilteringSettingsScreen(
     onToggleLowPowerMode: (Boolean) -> Unit,
     onSelectTheme: (ThemePreference) -> Unit,
     onRestoreExcludedTopic: (String) -> Unit,
+    onTogglePreferredTopic: (String) -> Unit = {},
+    onToggleBlockedTopic: (String) -> Unit = {},
+    onAddBlockedKeyword: (String) -> Unit = {},
+    onRemoveBlockedKeyword: (String) -> Unit = {},
+    onAddPreferredKeyword: (String) -> Unit = {},
+    onRemovePreferredKeyword: (String) -> Unit = {},
+    onToggleFocusOnly: (Boolean) -> Unit = {},
+    onResetLearnedAffinities: () -> Unit = {},
+    onOpenInterestPicker: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val config = uiState.config
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+    var newBlockedKw by rememberSaveable { mutableStateOf("") }
+    var newPreferredKw by rememberSaveable { mutableStateOf("") }
 
     val excludedWaves = uiState.waves.filter {
         it.overrideState == TopicOverride.EXCLUDED || it.id in config.excludedTopicIds
@@ -151,13 +167,6 @@ fun FilteringSettingsScreen(
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SettingsNavigationCard(
-                            icon = Icons.AutoMirrored.Outlined.TrendingUp,
-                            title = "نبض السوق والاهتمامات الذكية",
-                            subtitle = "${uiState.marketPulse.uniquePostsCount} منشور فريد • ${uiState.marketPulse.opportunitiesCount} فرص تجارية محتملة • رسوم أسبوعية",
-                            onClick = onOpenMarketPulse,
-                            testTag = "settings_open_market_pulse_screen"
-                        )
-                        SettingsNavigationCard(
                             icon = Icons.Outlined.Dashboard,
                             title = "لوحة المتابعة والإحصائيات",
                             subtitle = "تم تحليل ${uiState.analyzedPostsCount} منشورًا • تقليل ${uiState.collapsedPostsCount} متشابهًا",
@@ -201,7 +210,210 @@ fun FilteringSettingsScreen(
                     }
                 }
 
-                // Section 3: تفضيلات الفلترة والمظهر
+                // Section 3: التحكم الشخصي في الخلاصة والاهتمامات
+                item {
+                    SettingsSectionHeader("التحكم الشخصي في الخلاصة والاهتمامات")
+                }
+                item {
+                    Card(
+                        shape = RoundedCornerShape(22.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SettingsSwitchRow(
+                                title = "اهتماماتي فقط",
+                                subtitle = "إخفاء المنشورات خارج اهتماماتك المفضلة مؤقتًا مع زر إظهار سريع",
+                                checked = config.focusOnlyOnInterests,
+                                onCheckedChange = onToggleFocusOnly,
+                                testTag = "switch_focus_only_interests"
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "اهتماماتي",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                TextButton(
+                                    onClick = onOpenInterestPicker,
+                                    modifier = Modifier.testTag("settings_open_interest_picker")
+                                ) {
+                                    Text("اختيار سريع")
+                                }
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                WaveTopicCatalog.all.forEach { topic ->
+                                    val selected = topic.id in config.preferredTopicIds
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { onTogglePreferredTopic(topic.id) },
+                                        label = { Text(topic.arabicLabel) },
+                                        modifier = Modifier.testTag("settings_prefer_${topic.id}")
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "مواضيع لا أريد رؤيتها (تُخفي المنشور فقط دون حظر الكاتب)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                WaveTopicCatalog.all.forEach { topic ->
+                                    val selected = topic.id in config.blockedTopicIds
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { onToggleBlockedTopic(topic.id) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer
+                                        ),
+                                        label = { Text(topic.arabicLabel) },
+                                        modifier = Modifier.testTag("settings_block_${topic.id}")
+                                    )
+                                }
+                            }
+
+                            // Custom Preferred Keywords
+                            Text(
+                                text = "كلمات مفضلة (تُبرز المنشورات المطابقة)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = newPreferredKw,
+                                    onValueChange = { newPreferredKw = it },
+                                    placeholder = { Text("مثال: كوتلن، روايات") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("settings_preferred_kw_input")
+                                )
+                                TextButton(
+                                    onClick = {
+                                        onAddPreferredKeyword(newPreferredKw)
+                                        newPreferredKw = ""
+                                    },
+                                    enabled = newPreferredKw.trim().length >= 2,
+                                    modifier = Modifier.testTag("settings_preferred_kw_add")
+                                ) {
+                                    Text("إضافة")
+                                }
+                            }
+                            if (config.preferredKeywords.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    config.preferredKeywords.forEach { kw ->
+                                        FilterChip(
+                                            selected = true,
+                                            onClick = { onRemovePreferredKeyword(kw) },
+                                            label = { Text("$kw ×") }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Custom Blocked Keywords
+                            Text(
+                                text = "كلمات محظورة (تُخفي المنشور فقط)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = newBlockedKw,
+                                    onValueChange = { newBlockedKw = it },
+                                    placeholder = { Text("مثال: إشاعة، تسريب") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("settings_blocked_kw_input")
+                                )
+                                TextButton(
+                                    onClick = {
+                                        onAddBlockedKeyword(newBlockedKw)
+                                        newBlockedKw = ""
+                                    },
+                                    enabled = newBlockedKw.trim().length >= 2,
+                                    modifier = Modifier.testTag("settings_blocked_kw_add")
+                                ) {
+                                    Text("إضافة")
+                                }
+                            }
+                            if (config.blockedKeywords.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    config.blockedKeywords.forEach { kw ->
+                                        FilterChip(
+                                            selected = true,
+                                            onClick = { onRemoveBlockedKeyword(kw) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+                                                selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer
+                                            ),
+                                            label = { Text("$kw ×") }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Local learned affinities summary
+                            if (config.topicAffinityScores.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val learnedCount = config.topicAffinityScores.size
+                                    Text(
+                                        text = "التعلم المحلي: تم رصد تفضيلات لـ $learnedCount مواضيع على جهازك",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = onResetLearnedAffinities,
+                                        modifier = Modifier.testTag("settings_reset_affinities")
+                                    ) {
+                                        Text("إعادة ضبط التعلم المحلي")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Section 4: تفضيلات الفلترة والمظهر
                 item {
                     SettingsSectionHeader("تفضيلات الفلترة والمظهر")
                 }

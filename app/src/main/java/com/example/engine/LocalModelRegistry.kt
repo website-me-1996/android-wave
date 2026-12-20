@@ -38,6 +38,9 @@ class LocalModelRegistry(private val context: Context) {
             "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx"
         private const val HF_E5_TOKENIZER_JSON_URL =
             "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/tokenizer.json"
+
+        private const val MIN_E5_MODEL_BYTES = 50L * 1024L * 1024L
+        private const val MIN_TOKENIZER_BYTES = 64L * 1024L
     }
 
     data class ModelInventory(
@@ -100,9 +103,10 @@ class LocalModelRegistry(private val context: Context) {
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val dir = getModelsDirectory()
-            val tmpModel = File(dir, "$E5_MODEL_FILE.part")
+            val tmpModel = File(dir, "$E5_MODEL_FILE.tmp")
             val finalModel = File(dir, E5_MODEL_FILE)
-            val tmpTok = File(dir, "tokenizer.json.part")
+            val tmpTok = File(dir, "tokenizer.json.tmp")
+            val tmpVocab = File(dir, "$E5_VOCAB_FILE.tmp")
             val vocabOut = File(dir, E5_VOCAB_FILE)
 
             try {
@@ -112,7 +116,16 @@ class LocalModelRegistry(private val context: Context) {
                     val subPct = if (total > 0L) ((downloaded * 10) / total).toInt().coerceIn(2, 10) else 5
                     onProgress(subPct, "تنزيل قاموس المفردات (${formatMb(downloaded)})")
                 }
-                extractVocabFromTokenizerJson(tmpTok, vocabOut)
+                if (tmpTok.length() < MIN_TOKENIZER_BYTES) {
+                    tmpTok.delete()
+                    error("ملف قاموس المفردات الذي تم تنزيله غير مكتمل")
+                }
+                extractVocabFromTokenizerJson(tmpTok, tmpVocab)
+                if (tmpVocab.length() <= 0L) {
+                    tmpVocab.delete()
+                    error("تعذر إنشاء ملف مفردات صالح")
+                }
+                atomicReplace(tmpVocab, vocabOut)
                 tmpTok.delete()
 
                 // Step 2: Download quantized INT8 ONNX weights (~118 MB)
@@ -127,17 +140,17 @@ class LocalModelRegistry(private val context: Context) {
                     onProgress(pct, "تم تنزيل ${formatMb(downloaded)}$totalStr")
                 }
 
-                if (tmpModel.length() < 1024 * 1024L) {
+                if (tmpModel.length() < MIN_E5_MODEL_BYTES) {
                     tmpModel.delete()
                     error("الملف الذي تم تنزيله غير مكتمل")
                 }
-                if (finalModel.exists()) finalModel.delete()
-                check(tmpModel.renameTo(finalModel)) { "تعذر حفظ ملف النموذج محليًا" }
+                atomicReplace(tmpModel, finalModel)
                 onProgress(100, "تم تثبيت Multilingual E5 Small INT8 محليًا بنجاح")
                 finalModel
             } catch (t: Throwable) {
                 tmpModel.delete()
                 tmpTok.delete()
+                tmpVocab.delete()
                 throw t
             }
         }
@@ -201,8 +214,25 @@ class LocalModelRegistry(private val context: Context) {
                 }
             }
             onBytes(downloaded, totalBytes)
+            if (downloaded <= 0L) {
+                target.delete()
+                error("الملف الذي تم تنزيله فارغ")
+            }
+            if (totalBytes > 0L && downloaded != totalBytes) {
+                target.delete()
+                error("التنزيل غير مكتمل ($downloaded / $totalBytes بايت)")
+            }
         } finally {
             connection?.disconnect()
+        }
+    }
+
+    private fun atomicReplace(tmpFile: File, finalFile: File) {
+        if (!tmpFile.renameTo(finalFile)) {
+            if (finalFile.exists()) {
+                finalFile.delete()
+            }
+            check(tmpFile.renameTo(finalFile)) { "تعذر حفظ ملف النموذج محليًا" }
         }
     }
 
