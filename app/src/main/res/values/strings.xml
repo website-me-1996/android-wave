@@ -1,0 +1,55 @@
+<resources>
+    <string name="app_name">موجة</string>
+    <string name="app_tagline">تنوع أكثر، تكرار أقل.</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">الرئيسية</string>
+    <string name="nav_waves">الموجات</string>
+    <string name="nav_settings">الإعدادات</string>
+
+    <!-- Welcome Screen -->
+    <string name="welcome_title">تصفح أكثر تنوعًا</string>
+    <string name="welcome_subtitle">موجة يقلل المحتوى المتكرر دون أن يحرمك من المحتوى الذي تحبه</string>
+    <string name="welcome_cta">ابدأ تجربتك</string>
+    <string name="welcome_hero_cd">رسم بصري يوضح تحول المحتوى المتكرر إلى تصفح متنوع وهادئ</string>
+
+    <!-- Privacy & Mode Setup -->
+    <string name="setup_title">الخصوصية ووضع التشغيل</string>
+    <string name="setup_subtitle">اختر الطريقة الأنسب لتجربتك؛ يمكنك التبديل بين الوضعين في أي وقت.</string>
+    <string name="mode_filtered_title">التصفح المفلتر</string>
+    <string name="mode_filtered_badge">الوضع الأساسي</string>
+    <string name="mode_filtered_desc">متصفح مدمج يكتشف المحتوى المتكرر ويطويه بهدوء دون حذفه، مع إمكانية عرضه بضغطة واحدة.</string>
+    <string name="mode_assistant_title">المساعد داخل التطبيقات</string>
+    <string name="mode_assistant_badge">مع فيسبوك الرسمي</string>
+    <string name="mode_assistant_desc">يعمل بموافقتك على جلسة تحليل مرئي محلية ويظهر إشارة هادئة عند اكتشاف موجة متكررة دون تعديل التطبيق الرسمي.</string>
+    <string name="privacy_local_only">التحليل يعمل على جهازك بالكامل</string>
+    <string name="privacy_no_server">لا يتم إرسال المنشورات إلى أي خادم</string>
+    <string name="privacy_no_screenshots">لا يتم تخزين صور الشاشة</string>
+    <string name="privacy_always_control">يمكن إيقاف التطبيق أو الفلترة في أي وقت</string>
+    <string name="setup_continue">متابعة إلى موجة</string>
+
+    <!-- Home Screen -->
+    <string name="status_filtering_active">الفلترة الذكية نشطة</string>
+    <string name="status_filtering_paused">الفلترة متوقفة مؤقتًا</string>
+    <string name="status_engine_preparing">جاري تجهيز محرك التحليل المحلي</string>
+    <string name="home_start_browsing">ابدأ التصفح</string>
+    <string name="home_open_assistant">الوضع المساعد للتطبيقات</string>
+    <string name="home_current_waves">الموجات الحالية</string>
+    <string name="home_no_waves_title">تصفحك متنوع حاليًا</string>
+    <string name="home_no_waves_desc">لم يرصد التحليل المحلي موجات متكررة بعد. عند بدء التصفح سيعمل موجة بصمت في الخلفية.</string>
+
+    <!-- Filtered Browsing -->
+    <string name="browsing_title">التصفح المفلتر</string>
+    <string name="browsing_tab_demo">معاينة محلية للتجربة</string>
+    <string name="browsing_tab_web">متصفح ويب مفلتر</string>
+    <string name="browsing_show_content">عرض المحتوى</string>
+    <string name="browsing_allow_temporarily">السماح بهذا الموضوع مؤقتًا</string>
+    <string name="browsing_representative_badge">المنشور المسموح به حاليًا</string>
+
+    <!-- Assistant Notification -->
+    <string name="assistant_channel_name">جلسة التحليل المحلي</string>
+    <string name="assistant_channel_desc">إشعار مستمر أثناء تشغيل جلسة المساعد المحلي بموافقة المستخدم</string>
+    <string name="assistant_notif_title">جلسة موجة المساعدة نشطة</string>
+    <string name="assistant_notif_text">التحليل المحلي يعمل في الذاكرة فقط دون تخزين صور الشاشة.</string>
+    <string name="assistant_notif_stop">إيقاف الجلسة</string>
+</resources>

@@ -1,0 +1,83 @@
+package com.example.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+// Light Mode Palette — Stitch Innovative Reader (Deep Sage + Warm Amber + Soft Paper)
+val WavePrimaryLight = Color(0xFF005439)
+val WaveOnPrimaryLight = Color(0xFFFFFFFF)
+val WavePrimaryContainerLight = Color(0xFF256D4F)
+val WaveOnPrimaryContainerLight = Color(0xFFA4ECC6)
+
+val WaveSecondaryLight = Color(0xFF904D00)
+val WaveOnSecondaryLight = Color(0xFFFFFFFF)
+val WaveSecondaryContainerLight = Color(0xFFFE932C)
+val WaveOnSecondaryContainerLight = Color(0xFF663500)
+
+val WaveTertiaryLight = Color(0xFF763538)
+val WaveOnTertiaryLight = Color(0xFFFFFFFF)
+val WaveTertiaryContainerLight = Color(0xFF934C4E)
+val WaveOnTertiaryContainerLight = Color(0xFFFFD2D1)
+
+val WaveBackgroundLight = Color(0xFFF7FAF5)
+val WaveOnBackgroundLight = Color(0xFF191C1A)
+val WaveSurfaceLight = Color(0xFFFFFFFF)
+val WaveOnSurfaceLight = Color(0xFF191C1A)
+val WaveSurfaceVariantLight = Color(0xFFDBE5DD)
+val WaveOnSurfaceVariantLight = Color(0xFF3F4943)
+val WaveOutlineLight = Color(0xFF707973)
+val WaveOutlineVariantLight = Color(0xFFBFC9C1)
+val WaveSurfaceContainerLowLight = Color(0xFFF2F4F0)
+val WaveSurfaceContainerLight = Color(0xFFECEFEA)
+val WaveSurfaceContainerHighLight = Color(0xFFE6E9E4)
+val WaveSurfaceContainerHighestLight = Color(0xFFE0E3DF)
+val WaveInverseSurfaceLight = Color(0xFF2D312E)
+val WaveInverseOnSurfaceLight = Color(0xFFEFF2ED)
+val WaveInversePrimaryLight = Color(0xFF8ED5B1)
+
+val WaveErrorLight = Color(0xFFBA1A1A)
+val WaveOnErrorLight = Color(0xFFFFFFFF)
+val WaveErrorContainerLight = Color(0xFFFFDAD6)
+val WaveOnErrorContainerLight = Color(0xFF93000A)
+
+// Dark Mode Palette — Serene Forest Slate + Warm Amber
+val WavePrimaryDark = Color(0xFF8ED5B1)
+val WaveOnPrimaryDark = Color(0xFF003824)
+val WavePrimaryContainerDark = Color(0xFF256D4F)
+val WaveOnPrimaryContainerDark = Color(0xFFA4ECC6)
+
+val WaveSecondaryDark = Color(0xFFFFB77D)
+val WaveOnSecondaryDark = Color(0xFF4D2600)
+val WaveSecondaryContainerDark = Color(0xFFD97707)
+val WaveOnSecondaryContainerDark = Color(0xFF3C1C00)
+
+val WaveTertiaryDark = Color(0xFFFFB3B3)
+val WaveOnTertiaryDark = Color(0xFF571D20)
+val WaveTertiaryContainerDark = Color(0xFF934C4E)
+val WaveOnTertiaryContainerDark = Color(0xFFFFD2D1)
+
+val WaveBackgroundDark = Color(0xFF101412)
+val WaveOnBackgroundDark = Color(0xFFE0E3DF)
+val WaveSurfaceDark = Color(0xFF1D201E)
+val WaveOnSurfaceDark = Color(0xFFE0E3DF)
+val WaveSurfaceVariantDark = Color(0xFF3F4943)
+val WaveOnSurfaceVariantDark = Color(0xFFBFC9C1)
+val WaveOutlineDark = Color(0xFF89938C)
+val WaveOutlineVariantDark = Color(0xFF3F4943)
+val WaveSurfaceContainerLowDark = Color(0xFF191C1A)
+val WaveSurfaceContainerDark = Color(0xFF1D201E)
+val WaveSurfaceContainerHighDark = Color(0xFF272B28)
+val WaveSurfaceContainerHighestDark = Color(0xFF323633)
+val WaveInverseSurfaceDark = Color(0xFFE0E3DF)
+val WaveInverseOnSurfaceDark = Color(0xFF2D312E)
+val WaveInversePrimaryDark = Color(0xFF226A4D)
+
+val WaveErrorDark = Color(0xFFFFB4AB)
+val WaveOnErrorDark = Color(0xFF690005)
+val WaveErrorContainerDark = Color(0xFF93000A)
+val WaveOnErrorContainerDark = Color(0xFFFFDAD6)
+
+// Semantic Phase Accents (gentle, non-punitive tones aligned with Stitch tokens)
+val WaveCalmToneLight = Color(0xFF005439)
+val WaveReducedToneLight = Color(0xFF904D00)
+val WaveLimitedToneLight = Color(0xFF256D4F)
+val WaveRecoveredToneLight = Color(0xFF3F4943)
