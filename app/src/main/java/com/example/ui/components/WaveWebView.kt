@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +66,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.domain.model.PostFilterDecision
+import com.example.engine.WaveFilteringEngine
 import org.json.JSONObject
 
 /**
@@ -539,9 +541,20 @@ fun WaveWebView(
         }
     }
 
+    val latestRuleSignature by WaveFilteringEngine.latestRuleSignatureFlow.collectAsState()
+    LaunchedEffect(latestRuleSignature, state.webView) {
+        if (filterHooks != null && latestRuleSignature != 0) {
+            state.webView?.evaluateJavascript(
+                "if (window.__waveResetAndRescan) { window.__waveResetAndRescan(); }",
+                null
+            )
+        }
+    }
+
     LaunchedEffect(state.isReadabilityModeEnabled, isDarkTheme, state.webView) {
         state.webView?.evaluateJavascript(
-            "if (window.__waveSetThemeDark) { window.__waveSetThemeDark($isDarkTheme); }",
+            "if (window.__waveSetThemeDark) { window.__waveSetThemeDark($isDarkTheme); }" +
+                "if (window.__waveSetObserverThemeDark) { window.__waveSetObserverThemeDark($isDarkTheme); }",
             null
         )
         state.applyReadabilityModeToWebView(state.isReadabilityModeEnabled)
@@ -729,6 +742,10 @@ fun WaveWebView(
                                 val hooks = latestFilterHooks.value
                                 if (hooks != null) {
                                     view?.evaluateJavascript(WAVE_DOM_OBSERVER_JS, null)
+                                    view?.evaluateJavascript(
+                                        "if (window.__waveSetObserverThemeDark) { window.__waveSetObserverThemeDark(${latestDarkTheme.value}); }",
+                                        null
+                                    )
                                     view?.evaluateJavascript(
                                         "if (window.__waveSetFilteringEnabled) { window.__waveSetFilteringEnabled(${hooks.filteringEnabled}); }",
                                         null
@@ -1162,11 +1179,103 @@ private const val WAVE_DOM_OBSERVER_JS = """
     });
   }
 
+  var batchTimer = null;
+  var MAX_POSTS_PER_TICK = 2;
+
+  function isDarkUi() {
+    if (window.__waveDarkTheme === true) return true;
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+        return true;
+      }
+      var targets = [document.body, document.documentElement];
+      for (var i = 0; i < targets.length; i++) {
+        var el = targets[i];
+        if (!el || !window.getComputedStyle) continue;
+        var bg = window.getComputedStyle(el).backgroundColor || '';
+        var m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+        if (m) {
+          var alpha = (m[4] !== undefined) ? parseFloat(m[4]) : 1;
+          if (alpha > 0.1) {
+            var lum = 0.299 * parseInt(m[1], 10) + 0.587 * parseInt(m[2], 10) + 0.114 * parseInt(m[3], 10);
+            return lum < 115;
+          }
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function applyBannerTheme(banner, titleEl, showBtn, allowBtn) {
+    var dark = isDarkUi();
+    if (banner) {
+      banner.style.background = dark ? '#1B2420' : '#F7FAF5';
+      banner.style.border = dark ? '1px solid #2E3D35' : '1px solid #BFC9C1';
+      banner.style.color = dark ? '#E3ECE6' : '#191C1A';
+    }
+    if (titleEl) {
+      titleEl.style.color = dark ? '#E3ECE6' : '#191C1A';
+    }
+    if (showBtn) {
+      showBtn.style.background = dark ? '#131B17' : '#FFFFFF';
+      showBtn.style.border = dark ? '1px solid #86D9A5' : '1px solid #005439';
+      showBtn.style.color = dark ? '#86D9A5' : '#005439';
+    }
+    if (allowBtn) {
+      allowBtn.style.color = dark ? '#E6B87A' : '#904D00';
+    }
+  }
+
+  function applyBoostPillTheme(pill) {
+    if (!pill) return;
+    var dark = isDarkUi();
+    pill.style.background = dark ? 'rgba(134,217,165,0.14)' : 'rgba(0,84,57,0.10)';
+    pill.style.color = dark ? '#86D9A5' : '#005439';
+    pill.style.border = dark ? '1px solid rgba(134,217,165,0.32)' : '1px solid rgba(0,84,57,0.22)';
+  }
+
+  window.__waveSetObserverThemeDark = function(isDark) {
+    window.__waveDarkTheme = !!isDark;
+    var banners = document.querySelectorAll('.wave-banner');
+    for (var i = 0; i < banners.length; i++) {
+      var b = banners[i];
+      applyBannerTheme(
+        b,
+        b.querySelector('.wave-banner-title'),
+        b.querySelector('.wave-banner-show-btn'),
+        b.querySelector('.wave-banner-allow-btn')
+      );
+    }
+    var pills = document.querySelectorAll('.wave-boost-pill');
+    for (var j = 0; j < pills.length; j++) {
+      applyBoostPillTheme(pills[j]);
+    }
+  };
+
   window.__waveSetFilteringEnabled = function(enabled) {
     window.__waveFilteringEnabled = !!enabled;
+    if (batchTimer) {
+      clearTimeout(batchTimer);
+      batchTimer = null;
+    }
     if (!enabled) {
-      revealTopic(null);
+      clearAllOverlays();
     } else {
+      scanArticles();
+    }
+  };
+
+  window.__waveResetAndRescan = function() {
+    if (batchTimer) {
+      clearTimeout(batchTimer);
+      batchTimer = null;
+    }
+    clearAllOverlays();
+    var checked = document.querySelectorAll('[data-wave-checked]');
+    for (var i = 0; i < checked.length; i++) {
+      checked[i].removeAttribute('data-wave-checked');
+    }
+    if (window.__waveFilteringEnabled) {
       scanArticles();
     }
   };
@@ -1714,7 +1823,8 @@ private const val WAVE_DOM_OBSERVER_JS = """
     var pill = document.createElement('div');
     pill.className = 'wave-boost-pill';
     pill.setAttribute('dir', 'rtl');
-    pill.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:6px 12px 2px 12px;padding:3px 10px;border-radius:999px;background:rgba(0,84,57,0.10);color:#005439;font-family:sans-serif;font-size:11.5px;font-weight:700;pointer-events:none;border:1px solid rgba(0,84,57,0.22);';
+    pill.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:6px 12px 2px 12px;padding:3px 10px;border-radius:999px;font-family:sans-serif;font-size:11.5px;font-weight:700;pointer-events:none;';
+    applyBoostPillTheme(pill);
     pill.innerText = '✨ من اهتماماتك';
     if (el.firstChild) {
       el.insertBefore(pill, el.firstChild);
@@ -1723,9 +1833,9 @@ private const val WAVE_DOM_OBSERVER_JS = """
     }
   }
 
-  function renderCollapsedWaveBanner(el, postId, idx, res) {
+  function renderCollapsedWaveBanner(el, postId, res) {
     var origDisplay = el.style.display || '';
-    var bannerId = 'wave_banner_' + postId + '_' + idx;
+    var bannerId = 'wave_banner_' + postId;
     el.setAttribute('data-wave-orig-display', origDisplay);
     el.setAttribute('data-wave-collapsed', '1');
     el.setAttribute('data-wave-topic-id', res.topicId || '');
@@ -1743,13 +1853,14 @@ private const val WAVE_DOM_OBSERVER_JS = """
     banner.id = bannerId;
     banner.className = 'wave-banner';
     banner.setAttribute('dir', 'rtl');
-    banner.style.cssText = 'margin:8px 10px;padding:12px 14px;border-radius:14px;background:#F7FAF5;color:#191C1A;border:1px solid #BFC9C1;font-family:sans-serif;font-size:13px;line-height:1.5;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;';
+    banner.style.cssText = 'margin:8px 10px;padding:12px 14px;border-radius:14px;font-family:sans-serif;font-size:13px;line-height:1.5;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;';
 
     var textCol = document.createElement('div');
     textCol.style.cssText = 'flex:1;min-width:160px;';
 
     var titleEl = document.createElement('div');
-    titleEl.style.cssText = 'font-weight:700;color:#191C1A;font-size:12.5px;';
+    titleEl.className = 'wave-banner-title';
+    titleEl.style.cssText = 'font-weight:700;font-size:12.5px;';
     titleEl.innerText = isTopicOrFocusBlock
       ? (res.reason || ('أُخفي منشور (' + topicLabel + ') — باقي منشورات الكاتب ظاهرة'))
       : ('تم تقليل منشور متشابه عن ' + topicLabel);
@@ -1761,8 +1872,9 @@ private const val WAVE_DOM_OBSERVER_JS = """
 
     var showBtn = document.createElement('button');
     showBtn.type = 'button';
+    showBtn.className = 'wave-banner-show-btn';
     showBtn.innerText = 'عرض المنشور';
-    showBtn.style.cssText = 'padding:6px 12px;border-radius:999px;border:1px solid #005439;background:#FFFFFF;color:#005439;font-size:12px;font-weight:700;cursor:pointer;';
+    showBtn.style.cssText = 'padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer;';
     showBtn.onclick = function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1770,11 +1882,13 @@ private const val WAVE_DOM_OBSERVER_JS = """
     };
     row.appendChild(showBtn);
 
+    var allowBtn = null;
     if (!isTopicOrFocusBlock && res.topicId) {
-      var allowBtn = document.createElement('button');
+      allowBtn = document.createElement('button');
       allowBtn.type = 'button';
+      allowBtn.className = 'wave-banner-allow-btn';
       allowBtn.innerText = 'السماح مؤقتًا';
-      allowBtn.style.cssText = 'padding:6px 10px;border-radius:999px;border:none;background:transparent;color:#904D00;font-size:11.5px;font-weight:600;cursor:pointer;';
+      allowBtn.style.cssText = 'padding:6px 10px;border-radius:999px;border:none;background:transparent;font-size:11.5px;font-weight:600;cursor:pointer;';
       allowBtn.onclick = function(ev) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1786,41 +1900,62 @@ private const val WAVE_DOM_OBSERVER_JS = """
       row.appendChild(allowBtn);
     }
 
+    applyBannerTheme(banner, titleEl, showBtn, allowBtn);
     banner.appendChild(row);
     if (el.parentNode) {
       el.parentNode.insertBefore(banner, el);
     }
   }
 
+  function computeStablePostId(el, text, hasMediaVideo) {
+    var existingId = el.getAttribute('data-wave-post-id');
+    if (existingId) return existingId;
+    var permalinkAnchor = el.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/watch/"], a[href*="/videos/"], a[href*="/story.php"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/photo"]');
+    var permalinkKey = (permalinkAnchor && permalinkAnchor.href) ? normalizePermalinkKey(permalinkAnchor.href) : '';
+    var cleanFallback = el.getAttribute('data-wave-clean-text') || text || '';
+    var seedStr = (permalinkKey && permalinkKey.length >= 6)
+      ? ('url_' + permalinkKey)
+      : (cleanFallback.substring(0, 180) + '_' + text.length + '_' + (hasMediaVideo ? 'vid' : 'txt'));
+    var postId = 'fb_' + hashString(seedStr);
+    el.setAttribute('data-wave-post-id', postId);
+    return postId;
+  }
+
   function scanArticles() {
     if (!window.WaveLocalBridge) return;
     if (isExcludedPage()) {
+      if (batchTimer) {
+        clearTimeout(batchTimer);
+        batchTimer = null;
+      }
       clearAllOverlays();
       return;
     }
 
     var candidates = document.querySelectorAll('article, div[role="article"], div[data-tracking-duration-id]');
-    candidates.forEach(function(el, idx) {
-      if (isInteractiveProtectedElement(el)) return;
+    var processedThisTick = 0;
+    var hasMore = false;
+
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      if (el.getAttribute('data-wave-checked') === '1') continue;
+      if (isInteractiveProtectedElement(el)) continue;
 
       var text = cleanFbText(el.innerText || '');
       var hasMediaVideo = !!(el.querySelector('video, a[href*="/reel/"], a[href*="/watch/"], a[href*="/videos/"]'));
-      if (text.length < 24 && !hasMediaVideo) return;
+      if (text.length < 24 && !hasMediaVideo) continue;
 
-      if (!isRealTopLevelFeedPost(el, text, false)) return;
+      if (!isRealTopLevelFeedPost(el, text, false)) continue;
 
-      // Reuse stable postId on rescan so updated comments/likes stay bound to the same post
-      var postId = el.getAttribute('data-wave-post-id');
-      var alreadyChecked = el.getAttribute('data-wave-checked') === '1';
-      if (!postId) {
-        var seedStr = (text.substring(0, 180) || '') + '_' + (hasMediaVideo ? 'vid' : 'txt') + '_' + idx;
-        postId = 'fb_' + hashString(seedStr);
-        el.setAttribute('data-wave-post-id', postId);
+      if (processedThisTick >= MAX_POSTS_PER_TICK) {
+        hasMore = true;
+        break;
       }
+      processedThisTick++;
 
-      if (!alreadyChecked) {
-        el.setAttribute('data-wave-checked', '1');
-      }
+      // Stable virtualization-safe postId (never includes DOM index)
+      var postId = computeStablePostId(el, text, hasMediaVideo);
+      el.setAttribute('data-wave-checked', '1');
 
       var extracted = null;
       try {
@@ -1830,13 +1965,13 @@ private const val WAVE_DOM_OBSERVER_JS = """
         }
       } catch (e) {}
 
-      if (alreadyChecked || !window.__waveFilteringEnabled) return;
+      if (!window.__waveFilteringEnabled) continue;
 
       // Send ONLY clean post body text (never raw comments, author headers, or UI chrome)
       var cleanBody = (extracted && extracted.itemObj && extracted.itemObj.text) ? extracted.itemObj.text : '';
       var isSponsored = !!(extracted && extracted.itemObj && extracted.itemObj.isSponsored);
       var snippetForEngine = isSponsored ? (cleanBody + '\nممول sponsored') : cleanBody;
-      if (!snippetForEngine || snippetForEngine.trim().length < 10) return;
+      if (!snippetForEngine || snippetForEngine.trim().length < 10) continue;
 
       el.setAttribute('data-wave-clean-text', cleanBody.substring(0, 420));
 
@@ -1847,12 +1982,19 @@ private const val WAVE_DOM_OBSERVER_JS = """
           el.setAttribute('data-wave-catalog-topic-id', res.matchedCatalogTopicId);
         }
         if (res.action === 'COLLAPSE') {
-          renderCollapsedWaveBanner(el, postId, idx, res);
+          renderCollapsedWaveBanner(el, postId, res);
         } else if (res.priorityBucket === 'BOOSTED_INTEREST') {
           injectBoostBadge(el);
         }
       } catch (e) {}
-    });
+    }
+
+    if (hasMore && !batchTimer) {
+      batchTimer = setTimeout(function() {
+        batchTimer = null;
+        scanArticles();
+      }, 40);
+    }
   }
 
   // Strictly passive listener: learns user topic affinity from real Facebook Like/Comment taps (zero automation)

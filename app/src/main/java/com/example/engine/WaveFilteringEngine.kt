@@ -52,6 +52,9 @@ class WaveFilteringEngine(
         private const val E5_TOPIC_SIMILARITY_THRESHOLD = 0.72f
         private const val LITE_TOPIC_SIMILARITY_THRESHOLD = 0.78f
         private const val TOPIC_CONFIDENCE_MARGIN = 0.05f
+
+        private val _latestRuleSignatureFlow = MutableStateFlow(0)
+        val latestRuleSignatureFlow: StateFlow<Int> = _latestRuleSignatureFlow.asStateFlow()
     }
 
     /**
@@ -237,10 +240,15 @@ class WaveFilteringEngine(
         val best = scored[0]
         val secondBest = scored.getOrNull(1)
 
-        // Conservative fail-open rule: require explicit whole-word keyword match OR high semantic
-        // confidence with a clear margin over the second-best topic. Otherwise return null (NORMAL).
+        // Conservative fail-open rule: prevent false positives from a single passing word in long posts.
+        val secondKwHits = secondBest?.keywordHits ?: 0
         val qualifies = when {
-            best.keywordHits >= 1 -> true
+            best.keywordHits >= 2 -> true
+            best.keywordHits == 1 && (
+                (!isRealOnnx && best.keywordHits > secondKwHits) ||
+                    best.semanticScore >= 0.35f ||
+                    rawWords.size <= 12
+                ) -> true
             isRealOnnx &&
                 best.semanticScore >= semanticThreshold &&
                 (secondBest == null || (best.semanticScore - secondBest.semanticScore) >= TOPIC_CONFIDENCE_MARGIN) -> true
@@ -359,6 +367,7 @@ class WaveFilteringEngine(
         withContext(Dispatchers.Default) {
             // 1. Fast non-blocking mutex cache / pause check (< 0.1ms)
             val ruleSig = configRuleSignature(config)
+            _latestRuleSignatureFlow.value = ruleSig
             val initialNow = nowProvider()
             val fastHit = stateMutex.withLock {
                 val cached = lookupCachedDecisionLocked(post.id, config, ruleSig, initialNow)
@@ -1111,6 +1120,7 @@ class WaveFilteringEngine(
      * Syncs excluded topic IDs loaded from local DataStore preferences.
      */
     suspend fun applyExcludedTopicIdsAsync(excludedIds: Set<String>, config: FilteringConfig) {
+        _latestRuleSignatureFlow.value = configRuleSignature(config)
         stateMutex.withLock {
             for (cluster in clusters.values) {
                 if (cluster.id in excludedIds) {
