@@ -9,6 +9,7 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -35,12 +36,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,13 +57,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -511,6 +518,8 @@ fun WaveWebView(
     isDarkTheme: Boolean = false
 ) {
     var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var webViewRecreateKey by remember { mutableIntStateOf(0) }
+    val surfaceColorArgb = MaterialTheme.colorScheme.surface.toArgb()
 
     val latestFilterHooks = remember { mutableStateOf(filterHooks) }
     latestFilterHooks.value = filterHooks
@@ -581,192 +590,255 @@ fun WaveWebView(
                 )
             }
 
-            if (state.errorMessage != null) {
-                Box(modifier = Modifier.padding(14.dp)) {
-                    CalmStateCard(
-                        icon = Icons.Outlined.Public,
-                        title = "تعذر تحميل الصفحة",
-                        description = "تحقق من اتصال الإنترنت ثم أعد المحاولة. يمكنك أيضًا تجربة صفحة الدخول السريع (mbasic) من القائمة.",
-                        actionLabel = "إعادة المحاولة",
-                        onAction = {
-                            state.dismissError()
-                            state.reload()
-                        }
-                    )
-                }
-            }
-
-            AndroidView(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .testTag("wave_reusable_webview"),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        configureInteractiveWebView(
-                            webView = this,
-                            config = config
-                        )
+            ) {
+                key(webViewRecreateKey) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("wave_reusable_webview"),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                setBackgroundColor(surfaceColorArgb)
+                                configureInteractiveWebView(
+                                    webView = this,
+                                    config = config
+                                )
 
-                        setOnTouchListener { v, event ->
-                            when (event.action) {
-                                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
-                                    if (!v.hasFocus()) {
-                                        v.requestFocus()
-                                        v.requestFocusFromTouch()
-                                    }
-                                }
-                            }
-                            false
-                        }
-
-                        addJavascriptInterface(
-                            WaveLocalDomBridge(
-                                hooksProvider = { latestFilterHooks.value }
-                            ),
-                            "WaveLocalBridge"
-                        )
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                state.loadProgress = newProgress
-                                state.isLoading = newProgress < 100
-                            }
-
-                            override fun onReceivedTitle(view: WebView?, title: String?) {
-                                if (!title.isNullOrBlank()) {
-                                    state.pageTitle = title
-                                }
-                            }
-
-                            override fun onCreateWindow(
-                                view: WebView?,
-                                isDialog: Boolean,
-                                isUserGesture: Boolean,
-                                resultMsg: Message?
-                            ): Boolean {
-                                if (!config.supportMultipleWindows || view == null || resultMsg == null) {
-                                    return false
-                                }
-                                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                                val popup = WebView(view.context).apply {
-                                    layoutParams = ViewGroup.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                    configureInteractiveWebView(this, config)
-                                    setOnTouchListener { v, event ->
-                                        if ((event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_UP) && !v.hasFocus()) {
-                                            v.requestFocus()
-                                            v.requestFocusFromTouch()
-                                        }
-                                        false
-                                    }
-                                    webViewClient = createSafeFacebookWebViewClient(
-                                        isUrlAllowed = { uri -> state.isUrlAllowed(uri) },
-                                        onPageStarted = { _, _ -> },
-                                        onPageFinished = { _, _ ->
-                                            state.flushCookiesQuietly()
-                                            state.refreshLoginSessionState()
-                                        },
-                                        onMainFrameError = { _ -> }
-                                    )
-                                    webChromeClient = object : WebChromeClient() {
-                                        override fun onCloseWindow(window: WebView?) {
-                                            state.closePopup()
+                                setOnTouchListener { v, event ->
+                                    when (event.action) {
+                                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
+                                            if (!v.hasFocus()) {
+                                                v.requestFocus()
+                                                v.requestFocusFromTouch()
+                                            }
                                         }
                                     }
-                                }
-                                state.attachPopupWebView(popup)
-                                transport.webView = popup
-                                resultMsg.sendToTarget()
-                                return true
-                            }
-
-                            override fun onShowFileChooser(
-                                webView: WebView?,
-                                filePathCallback: ValueCallback<Array<Uri>>?,
-                                fileChooserParams: FileChooserParams?
-                            ): Boolean {
-                                if (!config.allowFileChooser) return false
-                                pendingFileChooserCallback?.onReceiveValue(null)
-                                pendingFileChooserCallback = filePathCallback
-                                return try {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                    )
-                                    true
-                                } catch (_: Throwable) {
-                                    pendingFileChooserCallback?.onReceiveValue(null)
-                                    pendingFileChooserCallback = null
                                     false
                                 }
+
+                                addJavascriptInterface(
+                                    WaveLocalDomBridge(
+                                        hooksProvider = { latestFilterHooks.value }
+                                    ),
+                                    "WaveLocalBridge"
+                                )
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        state.loadProgress = newProgress
+                                        state.isLoading = newProgress < 100
+                                    }
+
+                                    override fun onReceivedTitle(view: WebView?, title: String?) {
+                                        if (!title.isNullOrBlank()) {
+                                            state.pageTitle = title
+                                        }
+                                    }
+
+                                    override fun onCreateWindow(
+                                        view: WebView?,
+                                        isDialog: Boolean,
+                                        isUserGesture: Boolean,
+                                        resultMsg: Message?
+                                    ): Boolean {
+                                        if (!config.supportMultipleWindows || view == null || resultMsg == null) {
+                                            return false
+                                        }
+                                        val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                                        val popup = WebView(view.context).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            setBackgroundColor(surfaceColorArgb)
+                                            configureInteractiveWebView(this, config)
+                                            setOnTouchListener { v, event ->
+                                                if ((event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_UP) && !v.hasFocus()) {
+                                                    v.requestFocus()
+                                                    v.requestFocusFromTouch()
+                                                }
+                                                false
+                                            }
+                                            webViewClient = createSafeFacebookWebViewClient(
+                                                isUrlAllowed = { uri -> state.isUrlAllowed(uri) },
+                                                onPageStarted = { _, _ -> },
+                                                onPageFinished = { _, _ ->
+                                                    state.flushCookiesQuietly()
+                                                    state.refreshLoginSessionState()
+                                                },
+                                                onMainFrameError = { _ -> },
+                                                onRenderProcessGoneCallback = { _, _ ->
+                                                    state.closePopup()
+                                                    true
+                                                }
+                                            )
+                                            webChromeClient = object : WebChromeClient() {
+                                                override fun onCloseWindow(window: WebView?) {
+                                                    state.closePopup()
+                                                }
+                                            }
+                                        }
+                                        state.attachPopupWebView(popup)
+                                        transport.webView = popup
+                                        resultMsg.sendToTarget()
+                                        return true
+                                    }
+
+                                    override fun onShowFileChooser(
+                                        webView: WebView?,
+                                        filePathCallback: ValueCallback<Array<Uri>>?,
+                                        fileChooserParams: FileChooserParams?
+                                    ): Boolean {
+                                        if (!config.allowFileChooser) return false
+                                        pendingFileChooserCallback?.onReceiveValue(null)
+                                        pendingFileChooserCallback = filePathCallback
+                                        return try {
+                                            photoPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                            )
+                                            true
+                                        } catch (_: Throwable) {
+                                            pendingFileChooserCallback?.onReceiveValue(null)
+                                            pendingFileChooserCallback = null
+                                            false
+                                        }
+                                    }
+                                }
+
+                                webViewClient = createSafeFacebookWebViewClient(
+                                    isUrlAllowed = { uri -> state.isUrlAllowed(uri) },
+                                    onPageStarted = { view, url ->
+                                        state.isLoading = true
+                                        state.errorMessage = null
+                                        if (!url.isNullOrBlank()) {
+                                            state.currentUrl = url
+                                        }
+                                        state.canGoBack = view?.canGoBack() == true
+                                        state.canGoForward = view?.canGoForward() == true
+                                    },
+                                    onPageFinished = { view, url ->
+                                        state.isLoading = false
+                                        state.canGoBack = view?.canGoBack() == true
+                                        state.canGoForward = view?.canGoForward() == true
+                                        if (!url.isNullOrBlank()) {
+                                            state.currentUrl = url
+                                        }
+                                        state.flushCookiesQuietly()
+                                        state.refreshLoginSessionState()
+
+                                        view?.evaluateJavascript(WAVE_READABILITY_MODE_JS, null)
+                                        view?.evaluateJavascript(
+                                            "if (window.__waveSetThemeDark) { window.__waveSetThemeDark(${latestDarkTheme.value}); }",
+                                            null
+                                        )
+                                        view?.evaluateJavascript(
+                                            "if (window.__waveSetReadabilityMode) { window.__waveSetReadabilityMode(${state.isReadabilityModeEnabled}); }",
+                                            null
+                                        )
+
+                                        val hooks = latestFilterHooks.value
+                                        if (hooks != null) {
+                                            view?.evaluateJavascript(WAVE_DOM_OBSERVER_JS, null)
+                                            view?.evaluateJavascript(
+                                                "if (window.__waveSetObserverThemeDark) { window.__waveSetObserverThemeDark(${latestDarkTheme.value}); }",
+                                                null
+                                            )
+                                            view?.evaluateJavascript(
+                                                "if (window.__waveSetFilteringEnabled) { window.__waveSetFilteringEnabled(${hooks.filteringEnabled}); }",
+                                                null
+                                            )
+                                        }
+                                    },
+                                    onMainFrameError = { desc ->
+                                        state.isLoading = false
+                                        state.errorMessage = desc
+                                    },
+                                    onRenderProcessGoneCallback = { crashedView, _ ->
+                                        try {
+                                            (crashedView?.parent as? ViewGroup)?.removeView(crashedView)
+                                            crashedView?.destroy()
+                                        } catch (_: Throwable) {
+                                        }
+                                        if (state.webView === crashedView) {
+                                            state.webView = null
+                                        }
+                                        state.isLoading = true
+                                        state.errorMessage = null
+                                        webViewRecreateKey++
+                                        true
+                                    }
+                                )
+
+                                state.webView = this
+                                state.refreshLoginSessionState()
+                                loadUrl(WaveWebViewHelpers.sanitizeUrl(state.currentUrl, config.initialUrl))
+                            }
+                        },
+                        update = { view ->
+                            state.webView = view
+                            view.setBackgroundColor(surfaceColorArgb)
+                        }
+                    )
+                }
+
+                if (state.errorMessage != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(24.dp)
+                            .testTag("webview_offline_overlay"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Public,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Text(
+                                text = "تعذّر تحميل الصفحة — تحقق من الاتصال بالإنترنت",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                textAlign = TextAlign.Center
+                            )
+                            Button(
+                                onClick = {
+                                    state.dismissError()
+                                    if (state.webView == null) {
+                                        webViewRecreateKey++
+                                    } else {
+                                        state.reload()
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier.testTag("webview_retry_button")
+                            ) {
+                                Text(
+                                    text = "أعد المحاولة",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
                             }
                         }
-
-                        webViewClient = createSafeFacebookWebViewClient(
-                            isUrlAllowed = { uri -> state.isUrlAllowed(uri) },
-                            onPageStarted = { view, url ->
-                                state.isLoading = true
-                                state.errorMessage = null
-                                if (!url.isNullOrBlank()) {
-                                    state.currentUrl = url
-                                }
-                                state.canGoBack = view?.canGoBack() == true
-                                state.canGoForward = view?.canGoForward() == true
-                            },
-                            onPageFinished = { view, url ->
-                                state.isLoading = false
-                                state.canGoBack = view?.canGoBack() == true
-                                state.canGoForward = view?.canGoForward() == true
-                                if (!url.isNullOrBlank()) {
-                                    state.currentUrl = url
-                                }
-                                state.flushCookiesQuietly()
-                                state.refreshLoginSessionState()
-
-                                view?.evaluateJavascript(WAVE_READABILITY_MODE_JS, null)
-                                view?.evaluateJavascript(
-                                    "if (window.__waveSetThemeDark) { window.__waveSetThemeDark(${latestDarkTheme.value}); }",
-                                    null
-                                )
-                                view?.evaluateJavascript(
-                                    "if (window.__waveSetReadabilityMode) { window.__waveSetReadabilityMode(${state.isReadabilityModeEnabled}); }",
-                                    null
-                                )
-
-                                val hooks = latestFilterHooks.value
-                                if (hooks != null) {
-                                    view?.evaluateJavascript(WAVE_DOM_OBSERVER_JS, null)
-                                    view?.evaluateJavascript(
-                                        "if (window.__waveSetObserverThemeDark) { window.__waveSetObserverThemeDark(${latestDarkTheme.value}); }",
-                                        null
-                                    )
-                                    view?.evaluateJavascript(
-                                        "if (window.__waveSetFilteringEnabled) { window.__waveSetFilteringEnabled(${hooks.filteringEnabled}); }",
-                                        null
-                                    )
-                                }
-                            },
-                            onMainFrameError = { desc ->
-                                state.isLoading = false
-                                state.errorMessage = desc
-                            }
-                        )
-
-                        state.webView = this
-                        state.refreshLoginSessionState()
-                        loadUrl(WaveWebViewHelpers.sanitizeUrl(state.currentUrl, config.initialUrl))
                     }
-                },
-                update = { view ->
-                    state.webView = view
                 }
-            )
+            }
 
             // Isolated IME bottom spacer avoids recomposing headers/toolbars during keyboard animation
             Spacer(modifier = Modifier.windowInsetsBottomHeight(WindowInsets.ime))
@@ -885,7 +957,8 @@ private fun createSafeFacebookWebViewClient(
     isUrlAllowed: (Uri) -> Boolean,
     onPageStarted: (WebView?, String?) -> Unit,
     onPageFinished: (WebView?, String?) -> Unit,
-    onMainFrameError: (String?) -> Unit
+    onMainFrameError: (String?) -> Unit,
+    onRenderProcessGoneCallback: (WebView?, RenderProcessGoneDetail?) -> Boolean = { _, _ -> true }
 ): WebViewClient {
     return object : WebViewClient() {
         override fun shouldOverrideUrlLoading(
@@ -933,6 +1006,13 @@ private fun createSafeFacebookWebViewClient(
             if (request?.isForMainFrame == true) {
                 onMainFrameError(error?.description?.toString() ?: "خطأ في الاتصال")
             }
+        }
+
+        override fun onRenderProcessGone(
+            view: WebView?,
+            detail: RenderProcessGoneDetail?
+        ): Boolean {
+            return onRenderProcessGoneCallback(view, detail)
         }
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.assistant.AssistantSessionBus
 import com.example.ui.WaveApp
 import com.example.ui.WaveViewModel
 import com.example.ui.theme.WaveTheme
@@ -45,6 +46,16 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         consumeIntentExtras(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AssistantSessionBus.setWaveInForeground(true)
+    }
+
+    override fun onPause() {
+        AssistantSessionBus.setWaveInForeground(false)
+        super.onPause()
     }
 
     private fun consumeIntentExtras(intent: Intent?) {

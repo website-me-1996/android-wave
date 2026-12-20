@@ -2,6 +2,7 @@ package com.example.assistant
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -35,6 +36,7 @@ class FloatingWaveOverlayManager(
     private var rootView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var currentExpanded = false
+    private var currentDarkMode = false
     private var currentPaused = false
     private var expandedTitleView: TextView? = null
     private var expandedSubtitleView: TextView? = null
@@ -45,14 +47,18 @@ class FloatingWaveOverlayManager(
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
 
+    private fun isDarkMode(): Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
     fun showOrUpdate(state: FloatingAssistantState) {
         if (!canDrawOverlays()) return
         val shouldExpand = state.isAlertExpanded && !state.detectedTopicTitle.isNullOrBlank()
+        val darkMode = isDarkMode()
         if (rootView == null) {
-            attachView(state, shouldExpand)
-        } else if (currentExpanded != shouldExpand) {
+            attachView(state, shouldExpand, darkMode)
+        } else if (currentExpanded != shouldExpand || currentDarkMode != darkMode) {
             remove()
-            attachView(state, shouldExpand)
+            attachView(state, shouldExpand, darkMode)
         } else if (shouldExpand) {
             if (lastRenderedTitle != state.detectedTopicTitle ||
                 lastRenderedCount != state.detectedSimilarCount ||
@@ -92,10 +98,11 @@ class FloatingWaveOverlayManager(
         lastRenderedTitle = null
         lastRenderedCount = -1
         currentExpanded = false
+        currentDarkMode = false
         currentPaused = false
     }
 
-    private fun attachView(state: FloatingAssistantState, shouldExpand: Boolean) {
+    private fun attachView(state: FloatingAssistantState, shouldExpand: Boolean, darkMode: Boolean) {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -116,13 +123,14 @@ class FloatingWaveOverlayManager(
         }
         layoutParams = params
         currentExpanded = shouldExpand
+        currentDarkMode = darkMode
         currentPaused = state.isPausedTemporarily
         currentTopicId = state.detectedTopicId
         lastRenderedTitle = state.detectedTopicTitle
         lastRenderedCount = state.detectedSimilarCount
 
         val view = if (shouldExpand) {
-            buildExpandedCard(state)
+            buildExpandedCard(state, darkMode)
         } else {
             buildCompactPill(state)
         }
@@ -185,14 +193,20 @@ class FloatingWaveOverlayManager(
         return pill
     }
 
-    private fun buildExpandedCard(state: FloatingAssistantState): View {
+    private fun buildExpandedCard(state: FloatingAssistantState, darkMode: Boolean): View {
+        val surfaceColor = if (darkMode) "#1B2420" else "#FFFFFF"
+        val borderColor = if (darkMode) "#2E3D35" else "#904D00"
+        val titleColor = if (darkMode) "#E3ECE6" else "#191C1A"
+        val subtitleColor = if (darkMode) "#B4C2B9" else "#3F4943"
+        val stopLinkColor = if (darkMode) "#9AB0A3" else "#687C80"
+
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             val bg = GradientDrawable().apply {
                 cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#FFFFFF"))
-                setStroke(dp(2), Color.parseColor("#904D00"))
+                setColor(Color.parseColor(surfaceColor))
+                setStroke(dp(2), Color.parseColor(borderColor))
             }
             background = bg
             elevation = dp(8).toFloat()
@@ -201,7 +215,7 @@ class FloatingWaveOverlayManager(
 
         val title = TextView(context).apply {
             text = formatExpandedTitle(state.detectedTopicTitle)
-            setTextColor(Color.parseColor("#191C1A"))
+            setTextColor(Color.parseColor(titleColor))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             maxWidth = dp(248)
         }
@@ -210,7 +224,7 @@ class FloatingWaveOverlayManager(
 
         val subtitle = TextView(context).apply {
             text = formatExpandedSubtitle(state.detectedSimilarCount)
-            setTextColor(Color.parseColor("#3F4943"))
+            setTextColor(Color.parseColor(subtitleColor))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(4), 0, dp(10))
             maxWidth = dp(248)
@@ -223,15 +237,15 @@ class FloatingWaveOverlayManager(
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
 
-        actionsRow.addView(makeActionChip("تفاصيل", primary = true) {
+        actionsRow.addView(makeActionChip("تفاصيل", primary = true, darkMode = darkMode) {
             val topicId = currentTopicId
             AssistantSessionBus.dismissAlert()
             openAppToWaveDetails(topicId)
         })
-        actionsRow.addView(makeActionChip("تجاهل", primary = false) {
+        actionsRow.addView(makeActionChip("تجاهل", primary = false, darkMode = darkMode) {
             AssistantSessionBus.dismissAlert()
         })
-        actionsRow.addView(makeActionChip("إيقاف مؤقت", primary = false) {
+        actionsRow.addView(makeActionChip("إيقاف مؤقت", primary = false, darkMode = darkMode) {
             onPauseSession()
             AssistantSessionBus.setPausedTemporarily(true)
         })
@@ -239,7 +253,7 @@ class FloatingWaveOverlayManager(
 
         val stopLink = TextView(context).apply {
             text = "إنهاء جلسة المساعدة"
-            setTextColor(Color.parseColor("#687C80"))
+            setTextColor(Color.parseColor(stopLinkColor))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(8), 0, dp(2))
             setOnClickListener { onStopSession() }
@@ -249,14 +263,29 @@ class FloatingWaveOverlayManager(
         return card
     }
 
-    private fun makeActionChip(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+    private fun makeActionChip(
+        label: String,
+        primary: Boolean,
+        darkMode: Boolean = false,
+        onClick: () -> Unit
+    ): TextView {
+        val textColor = when {
+            primary -> Color.WHITE
+            darkMode -> Color.parseColor("#E3ECE6")
+            else -> Color.parseColor("#005439")
+        }
+        val bgColor = when {
+            primary -> Color.parseColor("#005439")
+            darkMode -> Color.parseColor("#2E3D35")
+            else -> Color.parseColor("#DBE5DD")
+        }
         return TextView(context).apply {
             text = label
-            setTextColor(if (primary) Color.WHITE else Color.parseColor("#005439"))
+            setTextColor(textColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             val bg = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
-                setColor(if (primary) Color.parseColor("#005439") else Color.parseColor("#DBE5DD"))
+                setColor(bgColor)
             }
             background = bg
             setPadding(dp(10), dp(6), dp(10), dp(6))

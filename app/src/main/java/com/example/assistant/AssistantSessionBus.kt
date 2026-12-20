@@ -17,8 +17,15 @@ object AssistantSessionBus {
     private val _state = MutableStateFlow(FloatingAssistantState())
     val state: StateFlow<FloatingAssistantState> = _state.asStateFlow()
 
+    private val _isWaveInForeground = MutableStateFlow(false)
+    val isWaveInForeground: StateFlow<Boolean> = _isWaveInForeground.asStateFlow()
+
     @Volatile
     var sharedEngine: WaveFilteringEngine? = null
+
+    fun setWaveInForeground(inForeground: Boolean) {
+        _isWaveInForeground.value = inForeground
+    }
 
     fun updateOverlayPermission(granted: Boolean) {
         _state.update { it.copy(overlayPermissionGranted = granted) }

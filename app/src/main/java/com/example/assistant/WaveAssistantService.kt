@@ -38,7 +38,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -64,6 +66,11 @@ class WaveAssistantService : Service() {
         private const val CHANNEL_ID = "wave_assistant_channel"
         private const val NOTIFICATION_ID = 4102
         private const val SAMPLE_INTERVAL_MS = 4500L
+        private const val ALERT_AUTO_COLLAPSE_MS = 7000L
+
+        private val selfUiOrSystemKeywords = listOf(
+            "موجة", "الإعدادات والموجات", "إنهاء جلسة المساعدة", "إغلاق الكل"
+        )
 
         private val sensitivePrivacyKeywords = listOf(
             "كلمة المرور", "كلمة السر", "password", "passcode", "otp", "رمز التحقق",
@@ -93,8 +100,11 @@ class WaveAssistantService : Service() {
     private var captureHandler: Handler? = null
     private var samplingJob: Job? = null
     private var overlayObserverJob: Job? = null
+    private var alertAutoCollapseJob: Job? = null
     private var configObserverJob: Job? = null
     private var ocrInitJob: Job? = null
+    private val capturedContentVisible = MutableStateFlow(true)
+    private var lastSampledDHash: Long? = null
     @Volatile
     private var currentConfig: FilteringConfig = FilteringConfig()
     private var overlayManager: FloatingWaveOverlayManager? = null
@@ -175,6 +185,8 @@ class WaveAssistantService : Service() {
         }
 
         mediaProjection = projection
+        capturedContentVisible.value = true
+        lastSampledDHash = null
         captureThread = HandlerThread("WaveCaptureThread").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
 
@@ -188,7 +200,14 @@ class WaveAssistantService : Service() {
             }
 
             override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
-                // Respect system visibility pauses gracefully
+                capturedContentVisible.value = isVisible
+                if (!isVisible) {
+                    alertAutoCollapseJob?.cancel()
+                    alertAutoCollapseJob = null
+                    serviceScope.launch(Dispatchers.Main) {
+                        overlayManager?.remove()
+                    }
+                }
             }
         }, captureHandler)
 
@@ -211,11 +230,21 @@ class WaveAssistantService : Service() {
 
         AssistantSessionBus.markSessionStarted()
 
-        // Observe overlay updates on Main thread
+        // Observe overlay updates on Main thread, hiding whenever captured content is hidden or Wave is in foreground
         overlayObserverJob?.cancel()
         overlayObserverJob = serviceScope.launch(Dispatchers.Main) {
-            AssistantSessionBus.state.collectLatest { st ->
-                overlayManager?.showOrUpdate(st)
+            combine(
+                AssistantSessionBus.state,
+                capturedContentVisible,
+                AssistantSessionBus.isWaveInForeground
+            ) { st, isVisible, inWaveForeground ->
+                Triple(st, isVisible, inWaveForeground)
+            }.collectLatest { (st, isVisible, inWaveForeground) ->
+                if (!isVisible || inWaveForeground) {
+                    overlayManager?.remove()
+                } else {
+                    overlayManager?.showOrUpdate(st)
+                }
             }
         }
 
@@ -246,7 +275,10 @@ class WaveAssistantService : Service() {
             while (isActive) {
                 delay(SAMPLE_INTERVAL_MS)
                 val state = AssistantSessionBus.state.value
-                if (state.isPausedTemporarily) continue
+                if (state.isPausedTemporarily ||
+                    !capturedContentVisible.value ||
+                    AssistantSessionBus.isWaveInForeground.value
+                ) continue
                 analyzeSingleFrameInMemory()
             }
         }
@@ -291,6 +323,14 @@ class WaveAssistantService : Service() {
             val ocrResult = ocrEngine?.extractText(bitmap)
             val extractedText = ocrResult?.extractedText.orEmpty()
 
+            // 2b. Self-UI / Recents guard: skip OCR analysis and collapse any open alert
+            if (isSelfUiOrSystemText(extractedText)) {
+                alertAutoCollapseJob?.cancel()
+                alertAutoCollapseJob = null
+                AssistantSessionBus.dismissAlert()
+                return
+            }
+
             // 3. Privacy guard: never analyze password screens or private messages
             if (isSensitivePrivacyText(extractedText)) {
                 AssistantSessionBus.recordFrameAnalyzed(privacySkipped = true)
@@ -325,7 +365,16 @@ class WaveAssistantService : Service() {
                     similarCount = wave?.similarPostCount ?: 4,
                     expand = true
                 )
+                scheduleAlertAutoCollapse()
+            } else if (lastSampledDHash != null &&
+                lastSampledDHash != dHash &&
+                AssistantSessionBus.state.value.isAlertExpanded
+            ) {
+                alertAutoCollapseJob?.cancel()
+                alertAutoCollapseJob = null
+                AssistantSessionBus.dismissAlert()
             }
+            lastSampledDHash = dHash
         } catch (_: Throwable) {
             // Silently ignore transient frame issues; never crash or block external app
         } finally {
@@ -340,6 +389,19 @@ class WaveAssistantService : Service() {
         }
     }
 
+    private fun scheduleAlertAutoCollapse() {
+        alertAutoCollapseJob?.cancel()
+        alertAutoCollapseJob = serviceScope.launch {
+            delay(ALERT_AUTO_COLLAPSE_MS)
+            AssistantSessionBus.dismissAlert()
+        }
+    }
+
+    private fun isSelfUiOrSystemText(text: String): Boolean {
+        if (text.isBlank()) return false
+        return selfUiOrSystemKeywords.any { text.contains(it) }
+    }
+
     private fun isSensitivePrivacyText(text: String): Boolean {
         if (text.isBlank()) return false
         val lower = text.lowercase()
@@ -350,6 +412,8 @@ class WaveAssistantService : Service() {
         ocrInitJob?.cancel()
         samplingJob?.cancel()
         overlayObserverJob?.cancel()
+        alertAutoCollapseJob?.cancel()
+        alertAutoCollapseJob = null
         serviceScope.launch(Dispatchers.Main) {
             overlayManager?.remove()
         }
@@ -362,6 +426,9 @@ class WaveAssistantService : Service() {
     private fun cleanupCaptureResources() {
         ocrInitJob?.cancel()
         ocrInitJob = null
+        alertAutoCollapseJob?.cancel()
+        alertAutoCollapseJob = null
+        lastSampledDHash = null
 
         try {
             virtualDisplay?.release()
@@ -396,6 +463,8 @@ class WaveAssistantService : Service() {
     }
 
     override fun onDestroy() {
+        alertAutoCollapseJob?.cancel()
+        alertAutoCollapseJob = null
         overlayManager?.remove()
         cleanupCaptureResources()
         configObserverJob?.cancel()

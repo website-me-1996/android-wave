@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -342,7 +343,7 @@ fun NativeAssistantScreen(
                             PermissionStepRow(
                                 icon = Icons.Outlined.ScreenShare,
                                 title = "موافقة جلسة تحليل الشاشة (MediaProjection)",
-                                rationale = "تُطلب رسميًا من نظام أندرويد عند كل جلسة جديدة، وتنتهي فور الإيقاف دون تخزين أي صور.",
+                                rationale = "تُطلب رسميًا من نظام أندرويد عند كل جلسة جديدة، وتنتهي فور الإيقاف دون تخزين أي صور. على أندرويد 14+ اختر «تطبيق واحد ← فيسبوك».",
                                 granted = assistantState.sessionState == AssistantSessionState.RUNNING,
                                 actionLabel = null,
                                 onAction = null,
@@ -375,27 +376,45 @@ fun NativeAssistantScreen(
                             )
                         }
                     } else {
-                        Button(
-                            onClick = {
-                                val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                                mediaProjectionLauncher.launch(manager.createScreenCaptureIntent())
-                            },
-                            shape = RoundedCornerShape(18.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(56.dp)
-                                .testTag("assistant_start_session_button")
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(imageVector = Icons.Outlined.PlayArrow, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "بدء جلسة المساعد بموافقتي",
-                                style = MaterialTheme.typography.titleMedium
-                            )
+                            Button(
+                                onClick = {
+                                    val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                    val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                        manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+                                    } else {
+                                        manager.createScreenCaptureIntent()
+                                    }
+                                    mediaProjectionLauncher.launch(captureIntent)
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(56.dp)
+                                    .testTag("assistant_start_session_button")
+                            ) {
+                                Icon(imageVector = Icons.Outlined.PlayArrow, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "بدء جلسة المساعد بموافقتي",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                Text(
+                                    text = "عند ظهور نافذة النظام اختر «تطبيق واحد ← فيسبوك» لحصر التحليل داخل فيسبوك فقط.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                            }
                         }
                     }
                 }
