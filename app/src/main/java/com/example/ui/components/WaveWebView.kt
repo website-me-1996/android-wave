@@ -1096,11 +1096,12 @@ private const val WAVE_READABILITY_MODE_JS = """
  * - Collapses repetitive posts cleanly with the Stitch warm-amber bordered Wave card.
  * - Never interferes with login, 2FA, notifications, messages, composer, or open dialogs.
  */
-private const val WAVE_DOM_OBSERVER_JS = """
+internal const val WAVE_DOM_OBSERVER_JS = """
 (function() {
   if (window.__waveObserverAttached) return;
   window.__waveObserverAttached = true;
   window.__waveFilteringEnabled = true;
+  window.__waveUserRevealedIds = window.__waveUserRevealedIds || {};
 
   function isExcludedPage() {
     var path = (window.location.pathname || '').toLowerCase();
@@ -1158,15 +1159,26 @@ private const val WAVE_DOM_OBSERVER_JS = """
     return false;
   }
 
-  function revealElement(el) {
+  function revealElement(el, markUserRevealed) {
     if (!el) return;
     var orig = el.getAttribute('data-wave-orig-display');
     el.style.display = (orig !== null) ? orig : '';
+    var origVis = el.getAttribute('data-wave-orig-visibility');
+    if (origVis !== null) {
+      el.style.visibility = origVis;
+    }
     el.removeAttribute('data-wave-collapsed');
     var bannerId = el.getAttribute('data-wave-banner-id');
     if (bannerId) {
       var banner = document.getElementById(bannerId);
       if (banner) banner.remove();
+    }
+    if (markUserRevealed) {
+      el.setAttribute('data-wave-user-revealed', '1');
+      var pid = el.getAttribute('data-wave-post-id');
+      if (pid) {
+        window.__waveUserRevealedIds[pid] = true;
+      }
     }
   }
 
@@ -1174,7 +1186,7 @@ private const val WAVE_DOM_OBSERVER_JS = """
     var nodes = document.querySelectorAll('[data-wave-collapsed="1"]');
     nodes.forEach(function(el) {
       if (!topicId || el.getAttribute('data-wave-topic-id') === topicId) {
-        revealElement(el);
+        revealElement(el, false);
       }
     });
   }
@@ -1834,9 +1846,14 @@ private const val WAVE_DOM_OBSERVER_JS = """
   }
 
   function renderCollapsedWaveBanner(el, postId, res) {
+    if (el.getAttribute('data-wave-user-revealed') === '1' || (window.__waveUserRevealedIds && window.__waveUserRevealedIds[postId])) {
+      return;
+    }
     var origDisplay = el.style.display || '';
+    var origVisibility = el.style.visibility || '';
     var bannerId = 'wave_banner_' + postId;
     el.setAttribute('data-wave-orig-display', origDisplay);
+    el.setAttribute('data-wave-orig-visibility', origVisibility);
     el.setAttribute('data-wave-collapsed', '1');
     el.setAttribute('data-wave-topic-id', res.topicId || '');
     el.setAttribute('data-wave-banner-id', bannerId);
@@ -1878,7 +1895,7 @@ private const val WAVE_DOM_OBSERVER_JS = """
     showBtn.onclick = function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
-      revealElement(el);
+      revealElement(el, true);
     };
     row.appendChild(showBtn);
 
@@ -1938,6 +1955,7 @@ private const val WAVE_DOM_OBSERVER_JS = """
 
     for (var i = 0; i < candidates.length; i++) {
       var el = candidates[i];
+      if (el.getAttribute('data-wave-user-revealed') === '1') continue;
       if (el.getAttribute('data-wave-checked') === '1') continue;
       if (isInteractiveProtectedElement(el)) continue;
 
@@ -1955,6 +1973,11 @@ private const val WAVE_DOM_OBSERVER_JS = """
 
       // Stable virtualization-safe postId (never includes DOM index)
       var postId = computeStablePostId(el, text, hasMediaVideo);
+      if (window.__waveUserRevealedIds && window.__waveUserRevealedIds[postId]) {
+        el.setAttribute('data-wave-user-revealed', '1');
+        el.setAttribute('data-wave-checked', '1');
+        continue;
+      }
       el.setAttribute('data-wave-checked', '1');
 
       var extracted = null;

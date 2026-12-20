@@ -51,6 +51,7 @@ class WaveFilteringEngine(
         const val AFFINITY_BOOST_THRESHOLD = 0.35f
         private const val E5_TOPIC_SIMILARITY_THRESHOLD = 0.72f
         private const val LITE_TOPIC_SIMILARITY_THRESHOLD = 0.78f
+        private const val LITE_WAVE_CLUSTER_SIMILARITY_THRESHOLD = 0.90f
         private const val TOPIC_CONFIDENCE_MARGIN = 0.05f
 
         private val _latestRuleSignatureFlow = MutableStateFlow(0)
@@ -211,15 +212,16 @@ class WaveFilteringEngine(
                 0f
             }
 
-            // Combine whole-word keyword evidence with semantic similarity.
+            // Combine unique whole-word keyword evidence with semantic similarity without clamping ties.
             val kwScore = when {
-                kwHits >= 3 -> 1.0f
-                kwHits == 2 -> 0.88f
-                kwHits == 1 -> 0.72f
+                kwHits >= 4 -> 1.15f
+                kwHits == 3 -> 1.00f
+                kwHits == 2 -> 0.85f
+                kwHits == 1 -> 0.65f
                 else -> 0f
             }
             val combined = when {
-                isRealOnnx && kwHits > 0 -> (0.55f * sim + 0.65f * kwScore).coerceAtMost(1.2f)
+                isRealOnnx && kwHits > 0 -> (0.35f * sim) + kwScore
                 isRealOnnx -> sim
                 kwHits > 0 -> kwScore + (sim * 0.25f)
                 else -> 0f
@@ -236,20 +238,28 @@ class WaveFilteringEngine(
         }
 
         if (scored.isEmpty()) return null
-        scored.sortByDescending { it.combinedScore }
+        // Prefer strictly stronger unique keyword evidence first (prevents index-0 POLITICS bias on ties
+        // and prevents a single passing word from beating a multi-keyword COMEDY/TECH/SPORTS post).
+        scored.sortWith(
+            compareByDescending<TopicClassification> { it.keywordHits }
+                .thenByDescending { it.combinedScore }
+                .thenByDescending { it.semanticScore }
+        )
         val best = scored[0]
         val secondBest = scored.getOrNull(1)
 
-        // Conservative fail-open rule: prevent false positives from a single passing word in long posts.
+        // Conservative fail-open rule: prevent false positives from a single passing word in long posts
+        // or from ties against another topic (e.g. a joke mentioning "الحكومة" or "وزير").
         val secondKwHits = secondBest?.keywordHits ?: 0
         val qualifies = when {
             best.keywordHits >= 2 -> true
-            best.keywordHits == 1 && (
-                (!isRealOnnx && best.keywordHits > secondKwHits) ||
+            best.keywordHits == 1 && best.keywordHits > secondKwHits && (
+                !isRealOnnx ||
                     best.semanticScore >= 0.35f ||
                     rawWords.size <= 12
                 ) -> true
-            isRealOnnx &&
+            best.keywordHits == 0 &&
+                isRealOnnx &&
                 best.semanticScore >= semanticThreshold &&
                 (secondBest == null || (best.semanticScore - secondBest.semanticScore) >= TOPIC_CONFIDENCE_MARGIN) -> true
             else -> false
@@ -315,13 +325,16 @@ class WaveFilteringEngine(
         keywords: Set<String>
     ): Int {
         if (keywords.isEmpty()) return 0
-        var count = 0
+        // Deduplicate normalized spelling variants (e.g. "حكومة" & "حكومه" -> single hit)
+        val uniqueHits = HashSet<String>()
         for (kw in keywords) {
+            val normKw = ArabicTextNormalizer.normalizeWithFranco(kw)
+            if (normKw.isEmpty() || normKw in uniqueHits) continue
             if (matchesWholeWordOrPhrase(normalizedText, rawWords, stemmedTokens, kw)) {
-                count++
+                uniqueHits.add(normKw)
             }
         }
-        return count
+        return uniqueHits.size
     }
 
     private fun configRuleSignature(config: FilteringConfig): Int {
@@ -673,6 +686,12 @@ class WaveFilteringEngine(
         config: FilteringConfig,
         now: Long
     ): PostFilterDecision {
+        val isLiteOnnx = embedderLock.read {
+            embedder.isOnnxModelLoaded &&
+                (embedder.backendDisplayName.contains("Lite", ignoreCase = true) ||
+                    embedder.backendDisplayName.contains("اختباري"))
+        }
+
         // Find best matching existing cluster
         var matchedCluster: InternalCluster? = null
         var bestSimilarity = 0f
@@ -706,6 +725,12 @@ class WaveFilteringEngine(
                 continue
             }
 
+            // Lite ONNX guard: require at least 1 shared normalized non-stopword lexical token
+            // before merging two posts into the same repetitive wave cluster.
+            if (isLiteOnnx && vectorInfo.tokens.none { it in cluster.recentTokens }) {
+                continue
+            }
+
             val sim = cosineSimilarity(vectorInfo.embedding, cluster.centroid)
             if (sim > bestSimilarity) {
                 bestSimilarity = sim
@@ -714,7 +739,12 @@ class WaveFilteringEngine(
         }
 
         // Conservative threshold check: only attach to an existing cluster if confident
-        val threshold = config.similarityThreshold.coerceIn(0.60f, 0.92f)
+        val baseThreshold = config.similarityThreshold.coerceIn(0.60f, 0.92f)
+        val threshold = if (isLiteOnnx) {
+            maxOf(baseThreshold, LITE_WAVE_CLUSTER_SIMILARITY_THRESHOLD)
+        } else {
+            baseThreshold
+        }
         val confidentMatch = matchedCluster != null && (isExactDuplicate || bestSimilarity >= threshold)
 
         val cluster: InternalCluster
